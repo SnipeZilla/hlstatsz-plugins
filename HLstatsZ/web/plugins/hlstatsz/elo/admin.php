@@ -1,0 +1,161 @@
+<?php
+/*
+HLstatsZ - Real-time player and clan rankings and statistics
+Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+
+HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+This version is released under the GNU General Public License v2 or later.
+
+For current support and updates:
+   https://snipezilla.com
+   https://github.com/SnipeZilla
+   https://forums.alliedmods.net/forumdisplay.php?f=156
+*/
+if (!defined('IN_HLSTATS')) { die('Do not access this file directly'); }
+
+$h   = fn($text) => htmlspecialchars((string) $text, ENT_QUOTES);
+$now = time();
+
+echo '<div class="panel elo-admin">';
+echo '<input type="hidden" name="elo_do" value="save">';
+
+$db->query("SHOW TABLES LIKE 'hlstats_Elo_Results'");
+if ($db->num_rows() < 1) {
+    message('warning', 'The tables of ELO are not in the database. Open <a href="?mode=admin&amp;task=plugins">Plugins &rsaquo; Manage Plugins</a>: it makes them.');
+    echo '</div>';
+    return;
+}
+
+// Its settings are declared in Elo.plib: the daemon says them when it loads the plugin
+if (!pluginSettingsDeclared($plugin)) {
+    message('warning', 'The settings of ELO show here once its side on the daemon has started: within a minute of it.');
+    echo '</div>';
+    return;
+}
+$every = array(0 => 'Never', 1 => 'Month', 2 => '2 months', 3 => '3 months', 4 => '4 months', 6 => '6 months', 12 => 'Year');
+
+// The servers there are, by game
+$servers = array();
+$db->query("
+    SELECT s.serverId, s.name, s.game, g.name AS gameName
+    FROM hlstats_Servers AS s
+    LEFT JOIN hlstats_Games AS g ON g.code = s.game
+    ORDER BY g.name, s.game, s.sortorder, s.name
+");
+while ($row = $db->fetch_array()) {
+    $servers[(int) $row['serverId']] = $row;
+}
+
+if (($_POST['elo_do'] ?? '') === 'save') {
+    $said = array();
+
+    $rated = array_intersect_key($servers, array_flip(array_map('intval', is_array($_POST['servers'] ?? null) ? $_POST['servers'] : array())));
+    $db->query("DELETE FROM hlstats_Elo_Servers");
+    foreach (array_keys($rated) as $serverId) {
+        $db->query("INSERT INTO hlstats_Elo_Servers (serverId) VALUES ($serverId)");
+    }
+    // The rated servers that are not strict (the setting loose, as Elo.plib reads it): their ids
+    $free = array_intersect(array_keys($rated), array_map('intval', is_array($_POST['loose'] ?? null) ? $_POST['loose'] : array()));
+    pluginSettingSave($plugin, 'loose', implode(',', $free));
+    // (the settings Elo.plib declares, each between what it can be: all of them are in this form)
+    pluginSettingsSave($plugin, $_POST);
+    $months = (int) ($_POST['season_months'] ?? 0);
+    pluginSettingSave($plugin, 'season_months', isset($every[$months]) ? $months : 0);
+
+    if (!empty($_POST['start_over'])) {
+        // Everything that was rated, and the seasons: season 1 starts now. The rated servers and the settings stay.
+        foreach (array('Players', 'Matches', 'Results', 'Seasons') as $table) {
+            $db->query("DELETE FROM hlstats_Elo_$table");
+        }
+        $db->query("INSERT INTO hlstats_Elo_Seasons (season, startTime) VALUES (1, $now)");
+        $said[] = 'every ELO and every match is erased: season 1 starts now';
+    } elseif (!empty($_POST['new_season'])) {
+        $db->query("SELECT COALESCE(MAX(season), 0) + 1 FROM hlstats_Elo_Seasons");
+        $next = (int) $db->fetch_row()[0];
+        $db->query("INSERT INTO hlstats_Elo_Seasons (season, startTime) VALUES ($next, $now)");
+        $said[] = "season $next starts now";
+    }
+    message('success', 'Saved' . ($said ? ': ' . implode(', ', $said) : '') . '. HLstatsZ picks it up within a minute.');
+}
+
+// What is in the database now
+$value = fn($key) => (int) pluginSetting($plugin, $key);
+$rated = array();
+$db->query("SELECT serverId FROM hlstats_Elo_Servers");
+while ($row = $db->fetch_row()) {
+    $rated[(int) $row[0]] = true;
+}
+$loose = array_flip(array_map('intval', array_filter(explode(',', (string) pluginSetting($plugin, 'loose', '')), 'is_numeric')));
+$db->query("SELECT season, startTime FROM hlstats_Elo_Seasons WHERE startTime <= $now ORDER BY season DESC LIMIT 1");
+list($season, $since) = array_map('intval', $db->fetch_row() ?: array(1, $now));
+$db->query("SELECT COUNT(*) FROM hlstats_Elo_Matches WHERE season = $season");
+$played = (int) $db->fetch_row()[0];
+$months = (int) pluginSetting($plugin, 'season_months');
+$months = isset($every[$months]) ? $months : 0;
+// (the next one starts with a month: so many months after the month this one started in)
+$next   = $months ? mktime(0, 0, 0, (int) date('n', $since) + $months, 1, (int) date('Y', $since)) : 0;
+
+if (!$rated) {
+    message('warning', 'No server is rated yet: tick the ones whose maps are matches.');
+}
+
+$field = fn($key, $label, $tip, $unit = '') => '<label><span' . ($tip !== '' ? ' data-tooltip="' . $h($tip) . '"' : '') . '>' . $h($label) . '</span>'
+       . '<span>' . pluginSettingInput($plugin, $key) . ' ' . $h($unit) . '</span></label>';
+$tick  = fn($key, $label, $tip = '', $on = null, $class = '') => '<label class="elo-tick' . ($class !== '' ? " $class" : '') . '"><input type="checkbox" name="' . $key . '" value="1"' . (($on ?? $value($key)) ? ' checked' : '') . '> '
+       . '<span' . ($tip !== '' ? ' data-tooltip="' . $h($tip) . '"' : '') . '>' . $h($label) . '</span></label>';
+?>
+<div class="hlstats-admin-propgroup">
+<b>Rated servers</b>
+<p class="elo-note">A match is two teams of players, and a bot is nobody: the way matchmaking platforms rate. Tick <i>Non-strict</i> on a server of any other kind. Where HLstatsZ counts the bots (IgnoreBots off in the settings of that server), a team with nobody but bots is a team too: players against bots is a match (Left 4 Dead). And a map without teams, every player on his own, is rated player against player by their kills: a deathmatch without teams, or a server whose Game Type is deathmatch.</p>
+<div class="elo-servers">
+<?php
+$game = null;
+foreach ($servers as $serverId => $server) {
+    if ($server['game'] !== $game) {
+        $game = $server['game'];
+        echo '<div class="elo-game">' . $h($server['gameName'] ?? $game) . '</div>';
+    }
+    echo '<div class="elo-server"><label class="elo-tick"><input type="checkbox" name="servers[]" value="' . $serverId . '"' . (isset($rated[$serverId]) ? ' checked' : '') . '> ' . $h($server['name']) . '</label>'
+       . '<label class="elo-tick elo-loose"><input type="checkbox" name="loose[]" value="' . $serverId . '"' . (isset($loose[$serverId]) ? ' checked' : '') . '> <small>Non-strict</small></label></div>';
+}
+?>
+</div>
+</div>
+
+<div class="hlstats-admin-propgroup">
+<b>A match</b>
+<p class="elo-note">A match follows HLstatsZ, on every rated server. While a server has fewer players than its MinPlayers, nothing of it is counted: no kill, no round won, and that time is not played. Nor a kill in its bonus round, from the end of a round to the start of the next, where the server has BonusRoundIgnore.</p>
+<div class="elo-fields">
+    <?= $field('minutes', 'Played at least', 'A shorter map is not rated', 'minutes') ?>
+    <?= $field('players', 'Players a team, at least', 'Bots are not players', '') ?>
+    <?= $field('share', 'A player was there for', 'Of the match, on one team. Also when he left before the end.', '% at least') ?>
+    <?= $tick('kills', 'No rounds: more kills wins', 'On a map where the game gives no score and no round is won. Unticked: such a map is not rated.') ?>
+    <?= $field('bot_elo', 'ELO of a team of bots', 'On a server that is Non-strict. Beating the bots gives less and less to a player above it, and losing to them takes more.', '') ?>
+</div>
+</div>
+
+<div class="hlstats-admin-propgroup">
+<b>ELO</b>
+<div class="elo-fields">
+    <?= $field('points', 'An even match', 'What two teams of the same ELO play for. More for beating a stronger team, less for a weaker one.', 'points') ?>
+    <?= $field('placement', 'Placement matches', 'The first matches of a season: they count double, and the ELO shows when they are played. 0: none.', '') ?>
+    <?= $tick('say', 'Tell the players in game', 'When a match ends, and when a player types elo in the chat') ?>
+</div>
+</div>
+
+<div class="hlstats-admin-propgroup">
+<b>Seasons</b> <span class="elo-note">Season <?= $season ?>, since <?= $h(date('Y-m-d', $since)) ?> &middot; <?= $played ?> matches<?= $next ? ' &middot; season ' . ($season + 1) . ' on ' . $h(date('Y-m-d', $next)) : '' ?></span>
+<div class="elo-fields">
+    <label><span data-tooltip="It starts with a month">A new season every</span>
+        <select name="season_months"><?php foreach ($every as $n => $label) { echo '<option value="' . $n . '"' . ($n === $months ? ' selected' : '') . '>' . $h($label) . '</option>'; } ?></select></label>
+    <?= $field('season_keep', 'A player keeps', 'Of the distance between 1,000 and where he finished. 0: everyone starts at 1,000 again. 100: nothing changes.', '%') ?>
+    <?= $tick('awards', 'Awards for the first three', 'ELO Gold, Silver and Bronze: in the awards of each game of a rated server from the start (Global Awards), and when a season ends its first three get them (the awards of the player). Renamed in Game Settings > the game > Plugin Awards. Taken off there, they come back: untick this to stop them.') ?>
+    <?= $tick('new_season', 'Start season ' . ($season + 1) . ' now', '', false) ?>
+    <?= $tick('start_over', 'Erase every ELO and match', 'Season 1 starts now. The rated servers and these settings stay.', false, 'elo-danger') ?>
+</div>
+</div>
+
+<div class="elo-bar"><button type="submit" class="hlstats-btn is-primary">Save</button></div>
+</div>

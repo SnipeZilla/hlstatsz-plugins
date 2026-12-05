@@ -1,0 +1,9 @@
+{
+    "name": "HLZBans",
+    "version": "1.0.0",
+    "api": 1,
+    "nav": "hlzbans.nav",
+    "author": "SnipeZilla",
+    "url": "https://github.com/SnipeZilla/hlstatsz-web",
+    "description": "The bans pages: bans, comm blocks and servers of SourceBans / SourceBans++ (Source, CS2) and AMXBans (GoldSrc), managed from HLstatsZ by their admins signed in with Steam, without their websites. Its settings say where their external databases are or create them."
+}

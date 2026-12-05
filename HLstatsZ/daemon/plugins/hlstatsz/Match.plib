@@ -1,0 +1,2501 @@
+# HLstatsZ - Real-time player and clan rankings and statistics
+# Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+# Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+#
+# HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+# HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+# This version is released under the GNU General Public License v2 or later.
+#
+# For current support and updates:
+#    https://snipezilla.com
+#    https://github.com/SnipeZilla
+#    https://forums.alliedmods.net/forumdisplay.php?f=156
+
+#
+# Match mode
+#
+# A match is a reservation of a tracked server for a time slot (hlstats_Matches, written by the web pages). The
+# daemon takes it from there: it moves the match from one state to the next, counts what its players do while it
+# is live and writes the result.
+#
+
+package HLZ::Plugin::Match;
+
+use strict;
+use Mojo::JSON ();
+use List::Util ();
+
+
+##
+## What the plugin asks of the daemon
+##
+
+HLZ::plugin(
+    name        => 'Match',
+    site        => 'matches',    # its side on the website: plugins/hlstatsz/matches
+    version     => '1.0.0',
+    api         => 1,
+    author      => 'SnipeZilla',
+    description => 'Matches and tournaments on the tracked servers',
+    url         => 'https://github.com/SnipeZilla',
+);
+
+die "it needs HLZ::keep_name(), HLZ::min_players(), HLZ::can_show(), HLZ::kill_score() and HLZ::announce(): update HLstatsZ\n"
+    unless defined &HLZ::keep_name && defined &HLZ::min_players && defined &HLZ::can_show && defined &HLZ::kill_score
+        && defined &HLZ::announce && defined &HLZ::ranking_off && defined &HLZ::ask;
+
+HLZ::every(3 => \&match_tick);                    # every match is moved on
+HLZ::on(server_up        => \&match_server_up);   # the daemon made the object of a game server
+HLZ::on(kill             => \&match_kill);        # the score of the match: a kill, a team kill...
+HLZ::on(suicide          => \&match_suicide);     # ... a suicide
+HLZ::on(kill_counted     => \&match_ranking);     # the points of the public ranking the daemon counted
+HLZ::on(teamkill_counted => \&match_ranking);
+HLZ::on(suicide_counted  => \&match_ranking);
+HLZ::on(points           => \&match_ranking);
+HLZ::on(chat             => \&match_chat);        # "ready", "unready" and "join" during warm-up
+HLZ::on(map_change       => \&match_map_clock);   # the clock of the map of a server: when it started...
+HLZ::on(world_action     => \&match_map_clock);   # ... or the game started again
+HLZ::on(shutdown         => \&match_flush_all);   # the daemon stops: the running matches are written
+
+
+# Seconds between two reads of whether matches are on, two looks at hlstats_Matches, two writes of the players
+# of a live match, two "waiting for" lines during warm-up
+my $MATCH_OPTION_EVERY = 60;
+my $MATCH_POLL_EVERY   = 15;
+my $MATCH_FLUSH_EVERY  = 15;
+my $MATCH_REMIND_EVERY = 30;
+my $MATCH_JOIN_EVERY   = 60;   # with walk-ins: how to take the place of a player who is not there
+my $MATCH_PLUGIN_EVERY = 60;   # the server's match plugin is told again who plays (it gives up a match it hears nothing of)
+
+# A match is looked at from this many seconds before its start (the longest check-in)
+my $MATCH_LOOKAHEAD    = 3600;
+
+# A match whose server the daemon let go of (it dropped a silent server, or reloaded its configuration) waits
+# this many seconds after the end of its time slot for the server to come back, then is cancelled
+my $MATCH_ORPHAN_GRACE = 300;
+my $MATCH_EMPTY_GRACE  = 300;   # a match none of whose players is on the server for that long is given up (with walk-ins,
+                                # not before that long after the waiting time: anyone on the server can take the places)
+
+# A match of a tournament the daemon gives a server to starts this many seconds later (the players are told, and
+# can come), and its time slot counts this many minutes of warm-up a map (MATCH_WARMUP_MINUTES of the web pages)
+my $TOURNAMENT_LEAD      = 300;
+my $MATCH_WARMUP_MINUTES = 5;
+# Warm-up opens this many seconds before the start time of a match at least (its early start when it is longer), on
+# a server that is free: the players come and the map is changed. At the start time the match goes live when every
+# player is there; before it, when they are all there and type ready, from its early start on. A warm-up that opens
+# at the start time or later lasts this long when the map is changed (the players load it), and the one of each
+# next map this long.
+my $MATCH_WARMUP_EARLY = 300;
+my $MATCH_WARMUP_SHORT = 60;
+my $MATCH_WARMUP_MAP   = 120;
+
+# The clock of the game while a match is live (mp_timelimit, _match_timelimit()): the daemon ends the map this many
+# seconds before it runs out, so that the game does not end the map itself
+my $MATCH_CLOCK_MARGIN = 5;
+
+# Seconds the start and the end of a match stay in the menu of the game server's plugin (_match_osd())
+my $MATCH_OSD_LIVE = 10;
+my $MATCH_OSD_END  = 15;
+
+my $match_enabled     = 0;
+my $match_next_option = 0;
+my $match_next_poll   = 0;
+
+# The openings of the servers that have hours (_match_hours()): serverId => [[from, until], ...], in order, up to
+# $match_hours_until (what the web pages wrote; past it, a server is taken as open). Read again once a minute.
+my $MATCH_HOURS_EVERY = 60;
+my %match_hours;
+my $match_hours_until = 0;
+my $match_hours_next  = 0;
+
+# The matches the daemon is running: server address ("ip:port": addr in an event, HLZ::server(addr)) => the match
+my %match_attached;
+
+# When the clock of the map of each server started, the one its time limit (mp_timelimit) counts from: server
+# address => time (match_map_clock()). Not known for a map that was on when the daemon started.
+my %match_clock;
+
+# The tournaments in their early start (before their start time): server address => the tournament, for the servers
+# of a tournament with no match on them (_tournament_early()). Who of its players typed ready: tournamentId => {
+# steamId => 1 }. When each one is next told on its servers: tournamentId => time.
+my %tournament_window;
+my %tournament_ready;
+my %tournament_told;
+
+
+#
+# void match_tick ()
+#
+# Called every 3 seconds (HLZ::every). Nothing it does may stop the daemon: an error ends this tick and is printed.
+#
+
+sub match_tick
+{
+    return if HLZ::importing();
+
+    my $ok = eval {
+        my $now = int(time());
+
+        if ($now >= $match_next_option) {
+            $match_next_option = $now + $MATCH_OPTION_EVERY;
+            my $enabled = _match_option_enabled();
+            if ($enabled != $match_enabled) {
+                $match_enabled = $enabled;
+                HLZ::log("Match mode is " . ($enabled ? "enabled" : "disabled"));
+            }
+        }
+
+        # Switched off while a match is running: no new match starts, the running ones go to their end
+        if ($match_enabled && $now >= $match_next_poll) {
+            $match_next_poll = $now + $MATCH_POLL_EVERY;
+            _match_poll($now);
+        }
+
+        foreach my $addr (keys %match_attached) {
+            _match_step($addr, $now);
+        }
+        1;
+    };
+    HLZ::log("tick failed: $@") unless $ok;
+}
+
+
+#
+# int _match_option_enabled ()
+#
+# Whether matches are on: the Matches plugin of the website is switched on (Manage Plugins), and its setting enabled
+# is 1 (the switch of Admin > Plugins > Matches). 0 when the plugin of the website, which makes the tables of the
+# matches, was never switched on.
+#
+
+sub _match_option_enabled
+{
+    # Switched on in Manage Plugins, and Matches on in its settings (Admin > Plugins > Matches)
+    return 0 unless HLZ::enabled();
+    my $enabled = HLZ::settings()->{enabled};
+    return defined $enabled && $enabled eq '1' ? 1 : 0;
+}
+
+
+#
+# void _match_poll (int now)
+#
+# The matches that are not over and start within the hour: opens their check-in, starts them, picks up the ones
+# the daemon was running before a restart, cancels the ones that cannot be played.
+#
+
+sub _match_poll
+{
+    my ($now) = @_;
+
+    # The tournaments first: a match they give a server to now is seen below
+    eval { _tournament_poll($now); 1; } or HLZ::log("tournaments failed: $@");
+
+    my $sth = HLZ::query("
+        SELECT m.matchId, m.state, m.startTime, m.reservedUntil, m.settings, m.title, CONCAT(s.address, ':', s.port), m.serverId
+        FROM hlstats_Matches AS m
+        JOIN hlstats_Servers AS s ON s.serverId = m.serverId
+        WHERE m.state IN ('scheduled', 'checkin', 'warmup', 'live', 'paused')
+          AND m.startTime <= ?
+        ORDER BY m.startTime, m.matchId
+    ", $now + $MATCH_LOOKAHEAD);
+    return unless $sth;
+
+    my @rows;
+    while (my @row = $sth->fetchrow_array) {
+        push @rows, [@row];
+    }
+    $sth->finish;
+
+    # A match the daemon runs that the web pages took back: stopped by its organiser (it is 'cancelled', or back
+    # to waiting for a server), so it is not among the running ones any more, or not as started
+    my %started = map { $_->[0] => 1 } grep { $_->[1] ne 'scheduled' && $_->[1] ne 'checkin' } @rows;
+    foreach my $m (values %match_attached) {
+        _match_stopped($m, $now) unless $started{$m->{id}};
+    }
+
+    foreach my $row (@rows) {
+        my ($id, $state, $start, $until, $settings, $title, $addr, $server_id) = @$row;
+
+        # Running here already
+        next if $match_attached{$addr} && $match_attached{$addr}{id} == $id;
+
+        my $cfg = _match_settings($settings);
+        if (!$cfg) {
+            _match_cancel_row($id, "The rules of the match cannot be read");
+            next;
+        }
+        my $started = ($state eq 'warmup' || $state eq 'live' || $state eq 'paused') ? 1 : 0;
+
+        if ($now > $until) {
+            _match_cancel_row($id, $started ? "The daemon was not running during the match" : "The match did not start in its time slot");
+            next;
+        }
+
+        if (!$started && $now < $start) {
+            if ($state eq 'scheduled' && $now >= $start - $cfg->{checkinMinutes} * 60) {
+                HLZ::execute("UPDATE hlstats_Matches SET state = 'checkin', updatedAt = ? WHERE matchId = ? AND state = 'scheduled'", $now, $id);
+                HLZ::log("Match $id: check-in is open", 1, $addr);
+                _match_say(HLZ::server($addr), sprintf("%s starts on this server in %d minutes", _match_clean($title), int(($start - $now + 59) / 60)));
+            }
+            # Before its start (5 minutes, or its early start): warm-up, on a server that reports, has no other
+            # match and is open for matches at this time (its hours, Admin > Plugins > Matches)
+            my $early = $cfg->{earlyMinutes} * 60 > $MATCH_WARMUP_EARLY ? $cfg->{earlyMinutes} * 60 : $MATCH_WARMUP_EARLY;
+            next if $now < $start - $early || $match_attached{$addr} || !HLZ::server($addr) || !_match_open_now($server_id, $now);
+            _match_attach($id, $addr, $now);
+            next;
+        }
+
+        # Its start time has come (or it was running before a restart). One match at a time on a server: the
+        # next one waits for the end of the one before.
+        next if $match_attached{$addr};
+
+        my $server = HLZ::server($addr);
+        if (!$server) {
+            # The daemon knows a server from its first log line on: match_server_up() has the matches looked
+            # at again as soon as the server is there
+            if (!$started && $now > $start + $cfg->{graceMinutes} * 60) {
+                _match_cancel_row($id, "The server does not report to HLstatsZ");
+            }
+            next;
+        }
+
+        _match_attach($id, $addr, $now);
+    }
+}
+
+
+#
+# hashref _match_settings (string json)
+#
+# The rules of a match, as the web pages wrote them (hlstats_Matches.settings), with the defaults for what is
+# missing. undef when it is not JSON.
+#
+
+sub _match_settings
+{
+    my ($json) = @_;
+
+    my $cfg = eval { Mojo::JSON::from_json($json) };
+    return undef unless ref($cfg) eq 'HASH';
+
+    my %defaults = (
+        minutesPerMap  => 20,
+        winRule        => 'bestof',
+        ranked         => 0,
+        checkinMinutes => 15,
+        graceMinutes   => 10,
+        earlyMinutes   => 0,     # how long before its time its players can start it, all there and ready
+        format         => 1,     # players on each side (1v1, 2v2...)
+    );
+    while (my ($key, $default) = each %defaults) {
+        $cfg->{$key} = $default unless defined $cfg->{$key} && !ref($cfg->{$key}) && $cfg->{$key} ne '';
+    }
+    foreach my $key (qw(minutesPerMap checkinMinutes graceMinutes earlyMinutes format)) {
+        $cfg->{$key} = $defaults{$key} unless $cfg->{$key} =~ /^\d+$/;
+    }
+    $cfg->{minutesPerMap}  = 1  if $cfg->{minutesPerMap} < 1;
+    $cfg->{checkinMinutes} = 60 if $cfg->{checkinMinutes} > 60;
+    $cfg->{earlyMinutes}   = 60 if $cfg->{earlyMinutes} > 60;
+    $cfg->{format}         = 1  if $cfg->{format} < 1;
+    $cfg->{format}         = 6  if $cfg->{format} > 6;
+    $cfg->{walkIn}         = ($cfg->{walkIn} && $cfg->{walkIn} ne '0') ? 1 : 0;
+    $cfg->{ranked}         = ($cfg->{ranked} && $cfg->{ranked} ne '0') ? 1 : 0;
+    $cfg->{winRule}        = 'bestof' unless $cfg->{winRule} eq 'points';
+
+    return $cfg;
+}
+
+
+#
+# void _match_attach (int matchId, string addr, int now)
+#
+# Reads a match and gives it to its server: a match that starts goes to warm-up on its first map, a match the
+# daemon was running before a restart goes on where its rows say it was.
+#
+
+sub _match_attach
+{
+    my ($id, $addr, $now) = @_;
+
+    my $server = HLZ::server($addr) or return;
+
+    my $sth = HLZ::query("
+        SELECT game, title, state, startTime, reservedUntil, currentMap, settings, team1Name, team2Name,
+               score1, score2, mapsWon1, mapsWon2
+        FROM hlstats_Matches
+        WHERE matchId = ?
+    ", $id);
+    return unless $sth;
+    my ($game, $title, $state, $start, $until, $current, $settings, $team1, $team2, $score1, $score2, $won1, $won2) = $sth->fetchrow_array;
+    $sth->finish;
+    return unless defined $state;
+
+    my $cfg = _match_settings($settings);
+    return _match_cancel_row($id, "The rules of the match cannot be read") unless $cfg;
+
+    my $m = {
+        id          => $id,
+        addr        => $addr,
+        game        => $game,
+        title       => _match_clean($title),
+        state       => 'warmup',
+        start       => $start,
+        until       => $until,
+        cfg         => $cfg,
+        team_name   => { 1 => _match_clean($team1), 2 => _match_clean($team2) },
+        score       => { 1 => $score1 + 0, 2 => $score2 + 0 },
+        maps_won    => { 1 => $won1 + 0, 2 => $won2 + 0 },
+        map_score   => { 1 => 0, 2 => 0 },
+        maps        => [],
+        current     => $current + 0,
+        players     => {},
+        bench       => {},
+        live_until  => 0,
+        next_flush  => 0,
+        next_remind => 0,
+        last_step   => $now,
+    };
+
+    $sth = HLZ::query("SELECT mapOrder, map, startedAt, endedAt, score1, score2 FROM hlstats_Match_Maps WHERE matchId = ? ORDER BY mapOrder", $id);
+    return unless $sth;
+    while (my ($order, $map, $started_at, $ended_at, $map1, $map2) = $sth->fetchrow_array) {
+        push @{$m->{maps}}, { order => $order, map => $map, started => $started_at, ended => $ended_at, score1 => $map1 + 0, score2 => $map2 + 0 };
+    }
+    $sth->finish;
+
+    $sth = HLZ::query("
+        SELECT steamId, playerId, team, ready, kills, deaths, headshots, suicides, teamKills, bestStreak, points,
+               secondsPlayed, disconnects, role
+        FROM hlstats_Match_Players
+        WHERE matchId = ? AND role IN ('player', 'substitute') AND team IN (1, 2)
+    ", $id);
+    return unless $sth;
+    my %side = (1 => 0, 2 => 0);
+    while (my @p = $sth->fetchrow_array) {
+        my $entry = {
+            steamid => $p[0], playerid => $p[1], team => $p[2], ready => $p[3], kills => $p[4], deaths => $p[5],
+            headshots => $p[6], suicides => $p[7], teamkills => $p[8], best_streak => $p[9], ranking => $p[10],
+            seconds => $p[11], disconnects => $p[12], streak => 0, present => 0, dirty => 0,
+        };
+        # The substitutes of a team wait on its bench: one takes the place of a player who does not come
+        if ($p[13] eq 'substitute') {
+            $m->{bench}{$p[0]} = $entry;
+            next;
+        }
+        $m->{players}{$p[0]} = $entry;
+        $side{$p[2]}++;
+    }
+    $sth->finish;
+
+    # A match of a bracket: who takes a place in it joins the team of the tournament too. Asked apart: these
+    # columns came with the tournaments, and a match is played without them.
+    $sth = HLZ::query("SELECT tournamentId, team1Slot, team2Slot FROM hlstats_Matches WHERE matchId = ?", $id);
+    if ($sth) {
+        my ($tournament, $slot1, $slot2) = $sth->fetchrow_array;
+        $sth->finish;
+        if ($tournament && $slot1 && $slot2) {
+            $m->{tournament} = $tournament;
+            $m->{slot}       = { 1 => $slot1, 2 => $slot2 };
+        }
+    }
+
+    return _match_cancel_row($id, "The match has no map") unless @{$m->{maps}};
+    # (with walk-ins, a side may have nobody yet: anyone on the server fills it)
+    return _match_cancel_row($id, "The match needs a player on each side") unless ($side{1} && $side{2}) || $cfg->{walkIn};
+
+    # The map it is on. A match that starts is on its first one; one picked up after a restart is on the map
+    # its row says, which is live when that map was started and not ended.
+    my $resume = ($state eq 'live' || $state eq 'paused' || $state eq 'warmup') ? 1 : 0;
+    $m->{current} = 1 if !$resume || $m->{current} < 1;
+    my $map = _match_map($m);
+    return _match_cancel_row($id, "The match has no map $m->{current}") unless $map;
+
+    $match_attached{$addr} = $m;
+    _match_hold($m, $server);
+
+    if ($resume && $state ne 'warmup' && $map->{started} && !$map->{ended}) {
+        # Live before the restart: the clock of the map went on meanwhile, its score is the one last written
+        HLZ::log("Match $id: picked up live on map $m->{current} ($map->{map})", 1, $addr);
+        $m->{live_until}  = $map->{started} + $cfg->{minutesPerMap} * 60;
+        $m->{map_score}   = { 1 => $map->{score1}, 2 => $map->{score2} };
+        $m->{map_written} = "$map->{score1}:$map->{score2}";
+        $m->{next_flush}  = $now + $MATCH_FLUSH_EVERY;
+        _match_live_on($m, $server);
+        $m->{state} = 'live';
+        return;
+    }
+
+    if ($resume) {
+        HLZ::log("Match $id: picked up in warm-up on map $m->{current} ($map->{map})", 1, $addr);
+    } else {
+        HLZ::log("Match $id: starting, warm-up on map $m->{current} ($map->{map})", 1, $addr);
+        foreach my $p (values %{$m->{players}}) {
+            $p->{ready} = 0;
+        }
+        HLZ::execute("UPDATE hlstats_Match_Players SET ready = 0 WHERE matchId = ?", $id);
+        _match_timelimit_was($m, $server);
+    }
+    HLZ::execute("UPDATE hlstats_Matches SET state = 'warmup', currentMap = ?, updatedAt = ? WHERE matchId = ? AND state IN ('scheduled', 'checkin', 'warmup', 'live', 'paused')", $m->{current}, $now, $id);
+    _match_warmup($m, $server, $now);
+}
+
+
+#
+# hashref _match_map (hashref match)
+#
+# The map the match is on.
+#
+
+sub _match_map
+{
+    my ($m) = @_;
+    foreach my $map (@{$m->{maps}}) {
+        return $map if $map->{order} == $m->{current};
+    }
+    return undef;
+}
+
+
+#
+# void _match_warmup (hashref match, object server, int now)
+#
+# Warm-up on the current map of the match: changes the level when the server is on another one, and tells the
+# players.
+#
+
+sub _match_warmup
+{
+    my ($m, $server, $now) = @_;
+
+    $m->{state}       = 'warmup';
+    $m->{next_remind} = $now + $MATCH_REMIND_EVERY;
+    $m->{next_join}   = 0;
+    # The players have the grace minutes to come, counted from the start of the match or of this warm-up
+    $m->{open_at}     = ($now > $m->{start} ? $now : $m->{start}) + $m->{cfg}{graceMinutes} * 60;
+
+    my $map    = _match_map($m);
+    my $on     = $server->{map};
+    my $other  = lc(defined $on ? $on : '') ne lc($map->{map}) ? 1 : 0;
+    # (on the map of the match, but the daemon does not know when it started, nor the clock of the game: it is
+    # loaded again, its clock starts with it)
+    my $change = ($other || !defined $match_clock{$m->{addr}}) ? 1 : 0;
+
+    # When it goes live with every player there (due): the first map at the start time of the match, or after a
+    # minute to load the map when the warm-up opens at that time or after; the next maps after a short warm-up.
+    # From when it goes live as soon as they are all there and type ready (ready_from): its early start, or now.
+    if ($m->{current} <= 1) {
+        my $loaded       = $now + ($change ? $MATCH_WARMUP_SHORT : 0);
+        $m->{due}        = $loaded > $m->{start} ? $loaded : $m->{start};
+        $m->{ready_from} = $m->{start} - $m->{cfg}{earlyMinutes} * 60;
+    } else {
+        $m->{due}        = $now + $MATCH_WARMUP_MAP;
+        $m->{ready_from} = $now;
+    }
+
+    _match_say($server, sprintf("%s: %s vs %s, map %d of %d (%s). %s",
+        $m->{title}, $m->{team_name}{1}, $m->{team_name}{2}, $m->{current}, scalar(@{$m->{maps}}), $map->{map},
+        _match_when($m, $now, 0)));
+
+    _match_plugin($m, $server, $now);
+
+    # Map names come from the map pool; the check keeps anything else out of the console
+    if ($change && $map->{map} =~ /^[A-Za-z0-9_\-\.\/]+$/) {
+        HLZ::log("Match $m->{id}: changing level to $map->{map}" . ($other ? "" : " (again: when it started is not known)"), 1, $m->{addr});
+        HLZ::rcon($server, "changelevel " . $map->{map});
+    }
+}
+
+
+#
+# void match_server_up ()
+#
+# The hook server_up: the daemon knows a game server again, at its first log line after the daemon started, reloaded
+# its configuration or dropped a silent server. A match that was running on the server goes on with it at once (what
+# it asks of the daemon for its server is asked again: _match_hold()); one that waits for the server is looked at
+# again at the next tick.
+#
+
+sub match_server_up
+{
+    my ($e) = @_;
+    $match_next_poll = 0;
+
+    my $m = defined $e->{addr} ? $match_attached{$e->{addr}} : undef;
+    _match_hold($m, $e->{server}) if $m && $e->{server};
+}
+
+
+#
+# void _match_step (string addr, int now)
+#
+# One match, every 3 seconds: goes live when its players are all there at its start time (or all ready before),
+# ends its map when the time is up.
+#
+
+sub _match_step
+{
+    my ($addr, $now) = @_;
+
+    my $m      = $match_attached{$addr};
+    my $server = HLZ::server($addr);
+    my $since  = $now - $m->{last_step};
+    $m->{last_step} = $now;
+
+    if (!$server) {
+        # The daemon let go of the server. It knows it again at the next log line of the server. A warm-up does not
+        # wait for it long: nothing happens on a server that says nothing.
+        $m->{orphan_since} ||= $now;
+        if ($now > $m->{until} + $MATCH_ORPHAN_GRACE
+            || ($m->{state} eq 'warmup' && $now - $m->{orphan_since} >= $MATCH_EMPTY_GRACE && $now >= ($m->{open_at} || 0))) {
+            _match_cancel($m, undef, $now, "The server stopped reporting to HLstatsZ");
+        }
+        return;
+    }
+    $m->{orphan_since} = 0;
+
+    _match_hold($m, $server);
+
+    # Who is on the server
+    my %present;
+    foreach my $player (HLZ::players($server)) {
+        $present{$player->{uniqueid}} = $player if $player && defined $player->{uniqueid};
+    }
+    foreach my $p (values %{$m->{players}}) {
+        my $here = $present{$p->{steamid}};
+        if ($here) {
+            if (!$p->{playerid} && $here->{playerid}) {
+                $p->{playerid} = $here->{playerid};
+                $p->{dirty}    = 1;
+            }
+            if ($m->{state} eq 'live' && $since > 0 && $since < 60) {
+                $p->{seconds} += int($since);
+                $p->{dirty}    = 1;
+            }
+        } elsif ($p->{present} && $m->{state} eq 'live') {
+            $p->{disconnects}++;
+            $p->{streak} = 0;
+            $p->{dirty}  = 1;
+        }
+        $p->{present} = $here ? 1 : 0;
+    }
+
+    _match_plugin($m, $server, $now) if $now >= ($m->{next_plugin} || 0);
+
+    # How long none of its players has been on the server
+    if (grep { $_->{present} } values %{$m->{players}}) {
+        $m->{empty_since} = 0;
+    } else {
+        $m->{empty_since} ||= $now;
+    }
+    my $deserted = $m->{empty_since} && $now - $m->{empty_since} >= $MATCH_EMPTY_GRACE;
+
+    # And how long each side has had nobody: in a tournament, a team that does not come loses its match
+    foreach my $side (1, 2) {
+        if (grep { $_->{present} && $_->{team} == $side } values %{$m->{players}}) {
+            $m->{side_empty}{$side} = 0;
+        } else {
+            $m->{side_empty}{$side} ||= $now;
+        }
+    }
+
+    if ($m->{state} eq 'warmup') {
+
+        _match_fill($m, $server, $now, \%present) if $now >= ($m->{open_at} || 0);
+
+        my @waiting = grep { !($_->{present} && $_->{ready}) } values %{$m->{players}};
+        my @away    = grep { !$_->{present} } values %{$m->{players}};
+        my %side    = map { $_->{team} => 1 } grep { $_->{present} } values %{$m->{players}};
+        my $both    = $side{1} && $side{2};
+        my $full    = $both && !_match_short($m);    # (with walk-ins, the places nobody has are to be taken too)
+        if (($full && !@waiting && $now >= ($m->{ready_from} || 0)) || ($full && !@away && $now >= ($m->{due} || 0))
+            || ($both && $now >= ($m->{open_at} || 0) && $now >= ($m->{due} || 0))) {
+            # Everyone there at the start time, or everyone ready from its early start on; at the end of the waiting
+            # time, the players who are there (a side has one at least)
+            _match_go_live($m, $server, $now);
+        } elsif ($now > $m->{until}) {
+            _match_cancel($m, $server, $now, "The match did not start in its time slot");
+        } elsif ($deserted && $now >= ($m->{open_at} || 0) + ($m->{cfg}{walkIn} ? $MATCH_EMPTY_GRACE : 0)) {
+            # (with walk-ins, anyone on the server can take the places for a few minutes first)
+            _match_cancel($m, $server, $now, "None of its players came");
+        } elsif ($m->{tournament} && (my $absent = _match_absent($m, $now))) {
+            _match_forfeit($m, $server, $now, $absent);
+        } elsif ($now >= $m->{next_remind}) {
+            $m->{next_remind} = $now + $MATCH_REMIND_EVERY;
+            my $all = scalar(keys %{$m->{players}});
+            if (@away) {
+                _match_say($server, sprintf("%s: waiting for %d of %d players to come.", $m->{title}, scalar(@away), $all));
+            } else {
+                # (how many are ready, when that can start it sooner)
+                my $ready = ($m->{ready_from} || 0) < ($m->{due} || 0) ? sprintf(" (%d of %d ready)", $all - scalar(@waiting), $all) : "";
+                _match_say($server, sprintf("%s: everyone is here%s. %s", $m->{title}, $ready, _match_when($m, $now, 1)));
+            }
+        }
+
+    } elsif ($m->{state} eq 'live') {
+
+        if ($deserted) {
+            _match_cancel($m, $server, $now, "Its players left the server");
+        } elsif ($now >= $m->{live_until}) {
+            _match_end_map($m, $server, $now);
+        } elsif ($now >= $m->{next_flush}) {
+            _match_flush($m, $now);
+        }
+    }
+
+    # With walk-ins, from its start time on (warm-up or live): how anyone on the server takes a place that is free
+    if (($m->{state} eq 'warmup' || $m->{state} eq 'live') && $m->{cfg}{walkIn} && $now >= $m->{start} && $now >= ($m->{next_join} || 0)) {
+        my $free = scalar(grep { !$_->{present} } values %{$m->{players}}) + _match_short($m);
+        _match_invite($m, $server, $now, $free) if $free;
+    }
+}
+
+
+#
+# void _match_plugin (hashref match, object server, int now)
+#
+# Tells the match plugin of the game server which match is on, whether it is live, its class and who plays on
+# each side: hlz_match <matchId> <warmup|live> <class|all> <team 1> <team 2> "<title>". The server is named after
+# the title while the match lasts. A team is the Steam account numbers
+# of its players ([U:1:N]: STEAM_0:1:185674 is 371349), which no console takes apart as it does a Steam ID.
+# Said again every minute: the plugin gives up a match it hears nothing of, and a server that restarted learns
+# it again.
+#
+
+sub _match_plugin
+{
+    my ($m, $server, $now) = @_;
+    return unless $server;
+
+    $m->{next_plugin} = $now + $MATCH_PLUGIN_EVERY;
+
+    my %accounts = (1 => [], 2 => []);
+    foreach my $p (values %{$m->{players}}) {
+        next unless $accounts{$p->{team}} && $p->{steamid} =~ /^([01]):(\d+)$/;
+        push @{$accounts{$p->{team}}}, $2 * 2 + $1;
+    }
+    my $class = $m->{cfg}{classRule};
+    $class = 'all' unless defined $class && !ref($class) && $class =~ /^[A-Za-z0-9_]{1,32}$/;
+
+    HLZ::rcon($server, sprintf("hlz_match %d %s %s %s %s \"%s\"",
+        $m->{id},
+        $m->{state} eq 'live' ? 'live' : 'warmup',
+        $class,
+        join(',', sort { $a <=> $b } @{$accounts{1}}) || 0,
+        join(',', sort { $a <=> $b } @{$accounts{2}}) || 0,
+        $m->{title}));
+
+    # While it is live, the clock of the game after what its plugin heard: a plugin that holds the time limit at 0
+    # during a match does not take it away (the same value again changes nothing on the server)
+    HLZ::rcon($server, "mp_timelimit $m->{timelimit}") if $m->{state} eq 'live' && $m->{timelimit};
+}
+
+
+#
+# void _match_live_on (hashref match, object server)
+# void _match_live_off (hashref match, object server)
+#
+# What tells the hooks at the end of this file that the match is live on its server ({counting}: _match_counting()),
+# and makes the daemon count whatever the number of players (HLZ::min_players: MinPlayers 0, then the server's own
+# again). server is undef when the daemon let go of it.
+#
+
+sub _match_live_on
+{
+    my ($m, $server) = @_;
+    $m->{counting} = 1;
+    HLZ::min_players($server, 0);
+}
+
+sub _match_live_off
+{
+    my ($m, $server) = @_;
+    delete $m->{counting};
+    HLZ::min_players($server) if $server;
+}
+
+
+#
+# void match_map_clock (hashref event)
+#
+# The hooks map_change and world_action: when the clock of the map of a server starts, the one its time limit
+# (mp_timelimit) counts from. The map started, or the game started again: Game_Commencing, Match_Start, or
+# Restart_Round_(N_seconds), in N seconds (mp_restartgame, sv_restart). While a map loads, and for a map that was on
+# when the daemon started, it is not known.
+# The clock of a match that is live on the server starts again with it (the match plugin of a server restarts the
+# game as a map goes live): its time limit is set again to run out when its map does, or set now when the start of
+# the map was not known.
+#
+
+sub match_map_clock
+{
+    my ($e) = @_;
+    my $addr = $e->{addr};
+    return unless defined $addr && $addr ne '';
+
+    if (defined $e->{stage}) {
+        if ($e->{stage} eq 'started') {
+            $match_clock{$addr} = int(time());
+        } else {
+            delete $match_clock{$addr};
+        }
+        return;
+    }
+    my $action = defined $e->{action} ? $e->{action} : '';
+    if ($action =~ /^(?:Game_Commencing|Match_Start)\z/) {
+        $match_clock{$addr} = int(time());
+    } elsif ($action =~ /^Restart_Round_\((\d+)_seconds?\)/) {
+        $match_clock{$addr} = int(time()) + $1;
+    } else {
+        return;
+    }
+
+    my $m      = $match_attached{$addr};
+    my $server = HLZ::server($addr);
+    return unless $m && $m->{state} eq 'live' && $m->{live_end} && $server;
+    $m->{live_until} = _match_timelimit($m, $server, int(time()), $m->{live_end});
+    HLZ::rcon($server, "mp_timelimit $m->{timelimit}") if $m->{timelimit};
+    HLZ::log("Match $m->{id}: the game restarted, mp_timelimit $m->{timelimit}", 1, $addr) if $m->{timelimit};
+}
+
+
+#
+# int _match_timelimit (hashref match, object server, int now, int end)
+#
+# The clock of the game for the map that goes live: its time limit (mp_timelimit, minutes from the start of the
+# clock of the map) runs out at the end of the map (end: the minutes of the map from when it went live), rounded up
+# to the minute. Sent after each message to
+# the match plugin of the server, the first as the map goes live (_match_plugin()); at 0 when the map ends and the
+# match goes on (the warm-up of the next map has no clock); given back as it was when the match is over
+# (_match_detach()).
+# Returns when the daemon ends the map: a few seconds before that clock runs out, so that the game never ends the
+# map of a match itself. Without the start of the clock of the map (the daemon started on that map: the warm-up
+# loads it again, see _match_warmup()), there is no clock in the game, and the map ends at its end.
+#
+
+sub _match_timelimit
+{
+    my ($m, $server, $now, $end) = @_;
+
+    my $clock = $match_clock{$m->{addr}};
+    delete $m->{timelimit};
+    # (a restart of the game counts from a few seconds after it was asked)
+    return $end unless defined $clock && $clock <= $now + 60 && $server;
+
+    my $limit = int(($end + $MATCH_CLOCK_MARGIN - $clock + 59) / 60);
+    $m->{timelimit}     = $limit;    # (sent with what the match plugin hears that it is live)
+    $m->{timelimit_set} = 1;
+    return $clock + $limit * 60 - $MATCH_CLOCK_MARGIN;
+}
+
+
+#
+# void _match_timelimit_was (hashref match, object server)
+#
+# Asks the server its time limit (mp_timelimit) as the match starts: what it is given back when the match is over.
+# Asked before the match plugin of the server hears of the match (it may hold the time limit at 0): the server
+# answers in the order it was asked. Not known for a match picked up after a restart of the daemon: its time limit is
+# then left as the match left it, until the next map gives the server its own (server.cfg).
+#
+
+sub _match_timelimit_was
+{
+    my ($m, $server) = @_;
+    HLZ::ask($server, 'mp_timelimit' => sub {
+        my ($server, $answer) = @_;
+        return unless defined $answer && $answer =~ /"?mp_timelimit"?\s*(?:=|is)\s*"?(\d+(?:\.\d+)?)/i;
+        $m->{timelimit_was} = $1 + 0 unless defined $m->{timelimit_was};
+    });
+}
+
+
+#
+# void _match_osd (object server, int seconds, string line, ...)
+#
+# The start and the end of a match, where nobody misses them: in the menu of the game server's plugin, seconds long,
+# for everybody on the server (HLZ::show). Said in the chat as well: a server whose game plugin shows no menu
+# (HLZ::can_show) has the line of the chat only.
+#
+
+sub _match_osd
+{
+    my ($server, $seconds, @lines) = @_;
+    return unless $server && HLZ::can_show($server, 'menu');
+    HLZ::show($server, 'menu', join('<br>', grep { defined && length } @lines), $seconds);
+}
+
+
+#
+# void _match_go_live (hashref match, object server, int now)
+#
+
+sub _match_go_live
+{
+    my ($m, $server, $now) = @_;
+
+    my $map = _match_map($m);
+    $map->{started}   = $now;
+    $m->{state}       = 'live';
+    $m->{live_end}    = $now + $m->{cfg}{minutesPerMap} * 60;
+    $m->{live_until}  = _match_timelimit($m, $server, $now, $m->{live_end});
+    $m->{map_score}   = { 1 => 0, 2 => 0 };
+    $m->{map_written} = "0:0";
+    $m->{next_flush}  = $now + $MATCH_FLUSH_EVERY;
+    foreach my $p (values %{$m->{players}}) {
+        $p->{streak} = 0;
+    }
+    _match_live_on($m, $server);
+
+    HLZ::execute("UPDATE hlstats_Match_Maps SET startedAt = ?, endedAt = 0, score1 = 0, score2 = 0, winner = 0 WHERE matchId = ? AND mapOrder = ?", $now, $m->{id}, $m->{current});
+    HLZ::execute("UPDATE hlstats_Matches SET state = 'live', updatedAt = ? WHERE matchId = ? AND state IN ('warmup', 'live', 'paused')", $now, $m->{id});
+
+    HLZ::log("Match $m->{id}: live on map $m->{current} ($map->{map}) for $m->{cfg}{minutesPerMap} minutes"
+        . ($m->{timelimit} ? ", mp_timelimit $m->{timelimit}" : ", no clock in the game (when its map started is not known)"), 1, $m->{addr});
+    _match_plugin($m, $server, $now);
+    _match_say($server, sprintf("%s is LIVE: map %d of %d, %d minutes. Good luck!",
+        $m->{title}, $m->{current}, scalar(@{$m->{maps}}), $m->{cfg}{minutesPerMap}));
+    _match_osd($server, $MATCH_OSD_LIVE, $m->{title},
+        sprintf("LIVE: map %d of %d, %s", $m->{current}, scalar(@{$m->{maps}}), $map->{map}),
+        sprintf("%d minutes. Good luck!", $m->{cfg}{minutesPerMap}));
+}
+
+
+#
+# void _match_end_map (hashref match, object server, int now)
+#
+# The time of the map is up: its score and its winner, then the next map, or the end of the match.
+#
+
+sub _match_end_map
+{
+    my ($m, $server, $now) = @_;
+
+    _match_live_off($m, $server);
+
+    my $map    = _match_map($m);
+    my ($s1, $s2) = ($m->{map_score}{1}, $m->{map_score}{2});
+    my $winner = $s1 > $s2 ? 1 : $s2 > $s1 ? 2 : 0;
+    $map->{ended} = $now;
+    $m->{score}{1} += $s1;
+    $m->{score}{2} += $s2;
+    $m->{maps_won}{$winner}++ if $winner;
+
+    HLZ::execute("UPDATE hlstats_Match_Maps SET score1 = ?, score2 = ?, winner = ?, endedAt = ? WHERE matchId = ? AND mapOrder = ?",
+        $s1, $s2, $winner, $now, $m->{id}, $m->{current});
+    HLZ::execute("UPDATE hlstats_Matches SET score1 = ?, score2 = ?, mapsWon1 = ?, mapsWon2 = ?, updatedAt = ? WHERE matchId = ?",
+        $m->{score}{1}, $m->{score}{2}, $m->{maps_won}{1}, $m->{maps_won}{2}, $now, $m->{id});
+    _match_flush($m, $now);
+
+    HLZ::log("Match $m->{id}: map $m->{current} ($map->{map}) ended $s1 - $s2", 1, $m->{addr});
+    _match_say($server, sprintf("Map %d is over: %s %d - %d %s", $m->{current}, $m->{team_name}{1}, $s1, $s2, $m->{team_name}{2}));
+
+    # Best-of ends as soon as a side has won more than half of the maps
+    my $maps   = scalar(@{$m->{maps}});
+    my $needed = int($maps / 2) + 1;
+    my $decided = ($m->{cfg}{winRule} eq 'bestof' && ($m->{maps_won}{1} >= $needed || $m->{maps_won}{2} >= $needed)) ? 1 : 0;
+
+    if ($decided || $m->{current} >= $maps) {
+        _match_finish($m, $server, $now);
+        return;
+    }
+
+    # The warm-up of the next map has no clock: the one of this map would end it, on the same map
+    delete $m->{live_end};
+    if ($m->{timelimit}) {
+        delete $m->{timelimit};
+        HLZ::rcon($server, "mp_timelimit 0");
+    }
+    _match_osd($server, $MATCH_OSD_END, $m->{title}, sprintf("Map %d of %d is over", $m->{current}, $maps),
+        sprintf("%s %d - %d %s", $m->{team_name}{1}, $s1, $s2, $m->{team_name}{2}));
+
+    $m->{current}++;
+    foreach my $p (values %{$m->{players}}) {
+        $p->{ready} = 0;
+    }
+    HLZ::execute("UPDATE hlstats_Match_Players SET ready = 0 WHERE matchId = ?", $m->{id});
+    HLZ::execute("UPDATE hlstats_Matches SET state = 'warmup', currentMap = ?, updatedAt = ? WHERE matchId = ? AND state IN ('warmup', 'live', 'paused')", $m->{current}, $now, $m->{id});
+    _match_warmup($m, $server, $now);
+}
+
+
+#
+# void _match_finish (hashref match, object server, int now)
+#
+# The winner: the side with more maps (best-of) or more points; maps level, the points decide; all level, a draw.
+#
+
+sub _match_finish
+{
+    my ($m, $server, $now) = @_;
+
+    my ($s1, $s2) = ($m->{score}{1}, $m->{score}{2});
+    my ($wa, $wb) = ($m->{maps_won}{1}, $m->{maps_won}{2});
+    my $winner = 0;
+    if ($m->{cfg}{winRule} eq 'bestof' && $wa != $wb) {
+        $winner = $wa > $wb ? 1 : 2;
+    } elsif ($s1 != $s2) {
+        $winner = $s1 > $s2 ? 1 : 2;
+    }
+
+    $m->{state} = 'finished';
+    HLZ::execute("UPDATE hlstats_Matches SET state = 'finished', stateReason = '', winner = ?, updatedAt = ? WHERE matchId = ? AND state IN ('warmup', 'live', 'paused')", $winner, $now, $m->{id});
+    _match_flush($m, $now);
+    _match_announce($m, $server, 'finished', $winner);
+
+    my $result = $winner ? "$m->{team_name}{$winner} wins" : "a draw";
+    HLZ::log("Match $m->{id}: finished, $result (maps $wa - $wb, points $s1 - $s2)", 1, $m->{addr});
+    _match_say($server, sprintf("%s is over: %s. Maps %d - %d, points %d - %d.", $m->{title}, $result, $wa, $wb, $s1, $s2)) if $server;
+    _match_osd($server, $MATCH_OSD_END, "$m->{title} is over", $winner ? "$m->{team_name}{$winner} wins" : "A draw",
+        sprintf("Maps %d - %d, points %d - %d", $wa, $wb, $s1, $s2));
+
+    _match_detach($m, $server);
+    $match_next_poll = 0;   # a match of a tournament: the next one is given its server at once
+}
+
+
+#
+# int _match_absent (hashref match, int now)
+#
+# Warm-up of a match of a tournament: the side (1 or 2) that has had nobody on the server for 5 minutes after the
+# waiting time, while the other side is there. 0 when there is none. Those 5 minutes are the ones a walk-in has to
+# take a place of the team.
+#
+
+sub _match_absent
+{
+    my ($m, $now) = @_;
+
+    return 0 unless $now >= ($m->{open_at} || 0) + $MATCH_EMPTY_GRACE;
+    foreach my $side (1, 2) {
+        my $since = $m->{side_empty}{$side} or next;
+        next if $m->{side_empty}{3 - $side};
+        return $side if $now - $since >= $MATCH_EMPTY_GRACE;
+    }
+    return 0;
+}
+
+
+#
+# void _match_forfeit (hashref match, object server, int now, int absent)
+#
+# A team of a tournament did not come to its match: the other one wins it, and moves on in the bracket.
+#
+
+sub _match_forfeit
+{
+    my ($m, $server, $now, $absent) = @_;
+
+    my $winner = 3 - $absent;
+    my $reason = "$m->{team_name}{$absent} did not come";
+
+    _match_live_off($m, $server);
+    $m->{state} = 'forfeit';
+    HLZ::execute("UPDATE hlstats_Matches SET state = 'forfeit', stateReason = ?, winner = ?, updatedAt = ? WHERE matchId = ? AND state IN ('warmup', 'live', 'paused')",
+        substr($reason, 0, 128), $winner, $now, $m->{id});
+    _match_flush($m, $now);
+    _match_announce($m, $server, 'forfeit', $winner);
+
+    HLZ::log("Match $m->{id}: forfeit, $reason", 1, $m->{addr});
+    _match_say($server, sprintf("%s: %s. %s wins.", $m->{title}, $reason, $m->{team_name}{$winner})) if $server;
+    _match_osd($server, $MATCH_OSD_END, "$m->{title} is over", $reason, "$m->{team_name}{$winner} wins");
+    _match_detach($m, $server);
+    $match_next_poll = 0;
+}
+
+
+#
+# void _match_cancel (hashref match, object server, int now, string reason)
+#
+# Ends a match the daemon is running without a result. server is undef when its object went away.
+#
+
+sub _match_cancel
+{
+    my ($m, $server, $now, $reason) = @_;
+
+    _match_live_off($m, $server);
+    $m->{state} = 'cancelled';
+    _match_cancel_row($m->{id}, $reason);
+    _match_flush($m, $now);
+    _match_announce($m, $server, 'cancelled', 0);
+    _match_say($server, sprintf("%s is cancelled: %s", $m->{title}, $reason)) if $server;
+    _match_osd($server, $MATCH_OSD_END, "$m->{title} is cancelled", $reason);
+    _match_detach($m, $server);
+}
+
+
+#
+# void _match_stopped (hashref match, int now)
+#
+# The web pages ended a match the daemon was running (its organiser stopped it): the daemon lets go of it. Its
+# row is the web pages' from here on; the server and its plugin are told.
+#
+
+sub _match_stopped
+{
+    my ($m, $now) = @_;
+
+    my $server = HLZ::server($m->{addr});
+
+    HLZ::log("Match $m->{id}: stopped from the web pages", 1, $m->{addr});
+    _match_live_off($m, $server);
+    $m->{state} = 'cancelled';
+    _match_flush($m, $now);
+    _match_announce($m, $server, 'cancelled', 0);
+    if ($server) {
+        _match_say($server, sprintf("%s was stopped by its organiser.", $m->{title}));
+        _match_osd($server, $MATCH_OSD_END, $m->{title}, "Stopped by its organiser");
+    }
+    _match_detach($m, $server);
+}
+
+
+#
+# void _match_cancel_row (int matchId, string reason)
+#
+# Cancels a match in the database. A match that is over is left as it is.
+#
+
+sub _match_cancel_row
+{
+    my ($id, $reason) = @_;
+    HLZ::execute("
+        UPDATE hlstats_Matches
+        SET state = 'cancelled', stateReason = ?, updatedAt = ?
+        WHERE matchId = ? AND state NOT IN ('finished', 'cancelled', 'forfeit')
+    ", substr($reason, 0, 128), int(time()), $id);
+    HLZ::log("Match $id: cancelled ($reason)");
+    return;
+}
+
+
+#
+# void _match_announce (hashref match, object server, string result, int winner)
+#
+# Tells the other plugins that the match is over (HLZ::announce): they hear the hook "Match.end". Once its result is
+# written. server is undef when its object went away.
+#   result       "finished", "forfeit" (a team of a tournament did not come) or "cancelled" (it has no result)
+#   winner       1 or 2, the side that won; 0 for a draw, and for a match that has no result
+#   match, title, game, ranked (1 when it counts for the public ranking), tournament (its id, or 0)
+#   teams        { 1 => name, 2 => name }
+#   points       { 1 => points, 2 => points }: the score of the match, all maps
+#   maps_won     { 1 => maps, 2 => maps }
+#   players      the players of the two sides as the match ends, each a hash: steamid (as the daemon keeps it:
+#                "1:234"), playerid (hlstats_Players, undef for one who never came), team (1 or 2), kills, deaths,
+#                headshots, suicides, teamkills, best_streak, points (his match points: kills less suicides and team
+#                kills), ranking (the points of the public ranking he won or lost in the match), seconds (played)
+#   substitutes  the same for those on the bench: also a player whose place was taken, with what he did before
+# What they get is theirs: a copy. Nothing a plugin does with it stops the end of the match.
+#
+
+sub _match_announce
+{
+    my ($m, $server, $result, $winner) = @_;
+
+    my @kept = qw(steamid playerid team kills deaths headshots suicides teamkills best_streak ranking seconds);
+    my $list = sub {
+        return [ map { my $p = $_; +{ (map { $_ => $p->{$_} } @kept), points => _match_score($p) } }
+                 sort { $a->{team} <=> $b->{team} || $a->{steamid} cmp $b->{steamid} } @_ ];
+    };
+    my $ok = eval {
+        HLZ::announce(end =>
+            server      => $server,
+            addr        => $m->{addr},
+            match       => $m->{id},
+            title       => $m->{title},
+            game        => $m->{game},
+            result      => $result,
+            winner      => $winner,
+            ranked      => $m->{cfg}{ranked} ? 1 : 0,
+            tournament  => $m->{tournament} || 0,
+            teams       => { 1 => $m->{team_name}{1}, 2 => $m->{team_name}{2} },
+            points      => { 1 => $m->{score}{1}, 2 => $m->{score}{2} },
+            maps_won    => { 1 => $m->{maps_won}{1}, 2 => $m->{maps_won}{2} },
+            players     => $list->(values %{$m->{players}}),
+            substitutes => $list->(values %{$m->{bench}}),
+        );
+        1;
+    };
+    HLZ::log("Match $m->{id}: the other plugins could not be told it is over: $@", 1, $m->{addr}) unless $ok;
+}
+
+
+#
+# void _match_hold (hashref match, object server)
+#
+# What a match asks of the daemon for its server, for as long as it lasts:
+#   - the server keeps its name (HLZ::keep_name): the match plugin of the game server names it after the match;
+#   - a match that does not count for the public ranking holds the ranking of the server off (HLZ::ranking_off):
+#     nothing counts there, no points, no kills, no bonus. For a minute: one the match forgot is given back by itself;
+#   - while it is live, the daemon counts whatever the number of players (HLZ::min_players, _match_live_on()).
+# Asked again at each look, and when the daemon knows the server again (a reload of its configuration, a server that
+# was silent: match_server_up()): a server that comes back has none of it.
+#
+
+sub _match_hold
+{
+    my ($m, $server) = @_;
+    HLZ::keep_name($server);
+    HLZ::ranking_off($server, 60) unless $m->{cfg}{ranked};
+    HLZ::min_players($server, 0) if $m->{counting};
+}
+
+
+#
+# void _match_detach (hashref match, object server)
+#
+
+sub _match_detach
+{
+    my ($m, $server) = @_;
+    _match_live_off($m, $server);
+    if ($server) {
+        HLZ::ranking_on($server);       # (the server counts again)
+        HLZ::keep_name($server, 0);     # (... and takes the name of its game server again)
+        # Its time limit as before the match, when the daemon changed it; then its match plugin hears the end (one
+        # that held the time limit gives back its own)
+        HLZ::rcon($server, "mp_timelimit $m->{timelimit_was}") if $m->{timelimit_set} && defined $m->{timelimit_was};
+        HLZ::rcon($server, "hlz_match_end $m->{id}");
+    }
+    delete @$m{qw(timelimit timelimit_set)};
+    delete $match_attached{$m->{addr}} if $match_attached{$m->{addr}} && $match_attached{$m->{addr}} == $m;
+}
+
+
+#
+# void _match_flush (hashref match, int now)
+#
+# Writes the players of a match whose numbers changed and, while it is live, the score of its map so far: what a
+# daemon that restarts goes on from.
+#
+
+sub _match_flush
+{
+    my ($m, $now) = @_;
+
+    $m->{next_flush} = $now + $MATCH_FLUSH_EVERY;
+    foreach my $p (values %{$m->{players}}, values %{$m->{bench}}) {
+        next unless $p->{dirty};
+        HLZ::execute_cached("match_flush_player", "
+            UPDATE hlstats_Match_Players
+            SET playerId = IFNULL(?, playerId), ready = ?, kills = ?, deaths = ?, headshots = ?, suicides = ?,
+                teamKills = ?, bestStreak = ?, points = ?, secondsPlayed = ?, disconnects = ?
+            WHERE matchId = ? AND steamId = ?
+        ", $p->{playerid}, $p->{ready}, $p->{kills}, $p->{deaths}, $p->{headshots}, $p->{suicides},
+           $p->{teamkills}, $p->{best_streak}, $p->{ranking}, $p->{seconds}, $p->{disconnects},
+           $m->{id}, $p->{steamid});
+        $p->{dirty} = 0;
+    }
+
+    if ($m->{state} eq 'live') {
+        my $score = "$m->{map_score}{1}:$m->{map_score}{2}";
+        if (!defined $m->{map_written} || $m->{map_written} ne $score) {
+            HLZ::execute_cached("match_flush_map", "UPDATE hlstats_Match_Maps SET score1 = ?, score2 = ? WHERE matchId = ? AND mapOrder = ?",
+                $m->{map_score}{1}, $m->{map_score}{2}, $m->{id}, $m->{current});
+            $m->{map_written} = $score;
+        }
+    }
+}
+
+
+#
+# void match_flush_all ()
+#
+# The hook shutdown: writes every running match, when the daemon stops.
+#
+
+sub match_flush_all
+{
+    foreach my $m (values %match_attached) {
+        eval { _match_flush($m, int(time())); };
+    }
+}
+
+
+##
+## Tournaments: the bracket is drawn, and its matches get a server and a time, without anybody doing it
+##
+
+#
+# void _tournament_poll (int now)
+#
+# Every 15 seconds, before the matches are looked at. A tournament whose registration is open starts at its start
+# time: its bracket is drawn with the teams that are there, and the matches of its first round are given a server.
+# With an early start (earlyMinutes), that long before its start time its players can join it and get ready on its
+# servers: it starts as soon as they are all there and ready (_tournament_early()).
+# A tournament that runs is kept up to date: the winner of a match moves on to the next round, a match whose two
+# teams are known gets a server and a time, the winner of the final wins the tournament. An error ends the work on
+# that tournament for this time and is printed.
+#
+
+sub _tournament_poll
+{
+    my ($now) = @_;
+
+    _match_hours($now);
+
+    my $sth = HLZ::query("
+        SELECT tournamentId, game, title, organiser, state, settings, plannedStart, startedAt
+        FROM hlstats_Tournaments
+        WHERE state = 'running' OR (state = 'registration' AND plannedStart > 0 AND plannedStart <= ?)
+        ORDER BY tournamentId
+    ", $now + 3600);
+    return unless $sth;
+    my @tournaments;
+    while (my $row = $sth->fetchrow_hashref) {
+        push @tournaments, { %$row };
+    }
+    $sth->finish;
+
+    %tournament_window = ();
+    foreach my $t (@tournaments) {
+        my $ok = eval {
+            $t->{cfg} = _tournament_settings($t->{settings});
+            if ($t->{state} eq 'registration') {
+                if ($t->{plannedStart} > $now) {
+                    # Before its start time: its early start, when it has one
+                    my $early = $t->{cfg} ? $t->{cfg}{earlyMinutes} * 60 : 0;
+                    return 1 unless $early && $t->{plannedStart} - $early <= $now && _tournament_early($t, $now);
+                }
+                _tournament_start($t, $now) or return 1;
+            }
+            _tournament_sync($t, $now) if $t->{cfg};
+            1;
+        };
+        HLZ::log("Tournament $t->{tournamentId}: $@") unless $ok;
+    }
+}
+
+
+#
+# bool _tournament_early (hashref tournament, int now)
+#
+# A tournament in its early start: on its servers that report and have no match on them, its players can join it
+# ("join") and get ready ("ready"): it is told there once a minute. 1 when every accepted player is on one of them and
+# ready (two teams at least): its start time is now, and it starts.
+#
+
+sub _tournament_early
+{
+    my ($t, $now) = @_;
+    my $id = $t->{tournamentId};
+
+    my @addrs = grep { HLZ::server($_) && !$match_attached{$_} } map { $_->[1] } _tournament_servers($t);
+    return 0 unless @addrs;
+    $t->{addrs} = \@addrs;
+    $tournament_window{$_} ||= $t foreach @addrs;
+
+    # Its players, and who of them is on one of its servers
+    my $sth = HLZ::query("SELECT steamId, team FROM hlstats_Tournament_Players WHERE tournamentId = ? AND approved = 1", $id) or return 0;
+    my %team;
+    while (my ($steam_id, $slot) = $sth->fetchrow_array) {
+        $team{$steam_id} = $slot;
+    }
+    $sth->finish;
+    my %here;
+    foreach my $server (map { HLZ::server($_) || () } @addrs) {
+        $here{$_->{uniqueid}} = 1 foreach grep { $_ && defined $_->{uniqueid} } HLZ::players($server);
+    }
+    my $ready = $tournament_ready{$id} ||= {};
+    delete $ready->{$_} foreach grep { !$team{$_} || !$here{$_} } keys %$ready;    # (who left, or is out of it)
+    my %teams = map { $_ => 1 } values %team;
+
+    if (keys(%teams) >= 2 && !grep { !$ready->{$_} } keys %team) {
+        my $moved = HLZ::execute("UPDATE hlstats_Tournaments SET plannedStart = ?, updatedAt = ? WHERE tournamentId = ? AND state = 'registration'", $now, $now, $id);
+        return 0 unless $moved && $moved > 0;
+        $t->{plannedStart} = $now;
+        delete $tournament_ready{$id};
+        delete $tournament_told{$id};
+        HLZ::log("Tournament $id: everyone is ready, it starts now");
+        _tournament_say($t, sprintf("Everyone is ready: %s starts now.", _match_clean($t->{title})));
+        return 1;
+    }
+
+    if ($now >= ($tournament_told{$id} || 0)) {
+        $tournament_told{$id} = $now + $MATCH_JOIN_EVERY;
+        _tournament_say($t, sprintf("%s starts in %d min: type !join to play, then !ready to start sooner (%d of %d ready).",
+            _match_clean($t->{title}), int(($t->{plannedStart} - $now + 59) / 60), scalar(keys %$ready), scalar(keys %team)));
+    }
+    return 0;
+}
+
+
+#
+# void _tournament_chat (hashref tournament, object server, object player, string message)
+#
+# Chat on a server of a tournament in its early start: "join" registers the player in it, as its page does; "ready"
+# and "unready" (or /ready) for one of its players. Everyone ready: it starts at the next look, 3 seconds later.
+#
+
+sub _tournament_chat
+{
+    my ($t, $server, $player, $message) = @_;
+    my $id  = $t->{tournamentId};
+    my $sid = $player->{uniqueid};
+    return unless defined $sid && $sid =~ /^[01]:\d+$/;    # (a Steam player)
+    my $name = _match_clean($player->{name});
+
+    return _tournament_join($t, $server, $player) if $message =~ /^[\/!]?join$/i;
+    return unless $message =~ /^\/?(un|not)?ready$/i;
+    my $ready = defined $1 ? 0 : 1;
+
+    my $sth = HLZ::query("SELECT steamId, approved, team FROM hlstats_Tournament_Players WHERE tournamentId = ?", $id) or return;
+    my (%approved, %teams);
+    while (my ($steam_id, $ok, $slot) = $sth->fetchrow_array) {
+        $approved{$steam_id} = $ok;
+        $teams{$slot} = 1 if $ok;
+    }
+    $sth->finish;
+    if (!defined $approved{$sid}) {
+        _match_say($server, sprintf("%s: type !join first to play in %s.", $name, _match_clean($t->{title})));
+        return;
+    }
+    if (!$approved{$sid}) {
+        _match_say($server, sprintf("%s: the organiser has not accepted you yet.", $name));
+        return;
+    }
+    my $list = $tournament_ready{$id} ||= {};
+    if ($ready) {
+        $list->{$sid} = 1;
+    } else {
+        delete $list->{$sid};
+    }
+    _match_say($server, sprintf("%s is %s (%d of %d)%s", $name, $ready ? "ready" : "not ready", scalar(keys %$list),
+        scalar(grep { $approved{$_} } keys %approved), keys(%teams) < 2 ? ": a second team has to join before it can start sooner." : ""));
+    $match_next_poll = 0;
+}
+
+
+#
+# void _tournament_join (hashref tournament, object server, object player)
+#
+# "join" on a server of a tournament in its early start: the player is registered in it as its page registers him,
+# with the same rules (Admin > Plugins > Matches): in the team that has the fewest players and room for one more,
+# accepted at once unless its organiser accepts each player.
+#
+
+sub _tournament_join
+{
+    my ($t, $server, $player) = @_;
+    my $id   = $t->{tournamentId};
+    my $sid  = $player->{uniqueid};
+    my $name = _match_clean($player->{name});
+
+    my %name;
+    my $sth = HLZ::query("SELECT team, name FROM hlstats_Tournament_Teams WHERE tournamentId = ?", $id) or return;
+    while (my ($slot, $team_name) = $sth->fetchrow_array) {
+        $name{$slot} = _match_clean(defined $team_name && $team_name ne '' ? $team_name : "Team $slot");
+    }
+    $sth->finish;
+
+    $sth = HLZ::query("SELECT team FROM hlstats_Tournament_Players WHERE tournamentId = ? AND steamId = ?", $id, $sid) or return;
+    my ($in) = $sth->fetchrow_array;
+    $sth->finish;
+    if ($in) {
+        _match_say($server, sprintf("%s is in %s already: type !ready when you are.", $name, $name{$in} || "Team $in"));
+        return;
+    }
+
+    # Who can register (Admin > Plugins > Matches): with "players who have played here", their hours on the servers
+    my $settings = HLZ::settings();
+    if (defined $settings->{register} && $settings->{register} eq '1') {
+        my $hours = defined $settings->{register_playtime} && $settings->{register_playtime} =~ /^\d+$/ ? $settings->{register_playtime} : 0;
+        $sth = HLZ::query("
+            SELECT COUNT(*), IFNULL(SUM(p.connection_time), 0)
+            FROM hlstats_PlayerUniqueIds AS u JOIN hlstats_Players AS p ON p.playerId = u.playerId
+            WHERE u.uniqueId = ?
+        ", $sid) or return;
+        my ($known, $seconds) = $sth->fetchrow_array;
+        $sth->finish;
+        if (!$known || $seconds < $hours * 3600) {
+            _match_say($server, $hours > 0 ? sprintf("%s: registering takes %d hours played on our servers.", $name, $hours)
+                                           : sprintf("%s: registering is for players who have played on our servers.", $name));
+            return;
+        }
+    }
+
+    # The team with the fewest players that has room for one more (its players and its substitutes)
+    my $size = $t->{cfg}{format} + $t->{cfg}{substitutes};
+    $sth = HLZ::query("
+        SELECT tt.team, COUNT(tp.steamId) AS players
+        FROM hlstats_Tournament_Teams AS tt
+        LEFT JOIN hlstats_Tournament_Players AS tp ON tp.tournamentId = tt.tournamentId AND tp.team = tt.team
+        WHERE tt.tournamentId = ?
+        GROUP BY tt.team
+        HAVING players < ?
+        ORDER BY players, tt.team
+        LIMIT 1
+    ", $id, $size) or return;
+    my ($slot) = $sth->fetchrow_array;
+    $sth->finish;
+    if (!$slot) {
+        _match_say($server, sprintf("%s: %s is full.", $name, _match_clean($t->{title})));
+        return;
+    }
+
+    my $approved = $t->{cfg}{joinRule} eq 'approval' ? 0 : 1;
+    my $added = HLZ::execute("
+        INSERT IGNORE INTO hlstats_Tournament_Players (tournamentId, steamId, playerId, name, team, approved, joinedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ", $id, $sid, $player->{playerid} || undef, substr($name, 0, 64), $slot, $approved, int(time()));
+    return unless $added && $added > 0;
+    HLZ::log("Tournament $id: $sid joins team $slot from the game", 1, $server);
+    _match_say($server, $approved ? sprintf("%s joins %s: type !ready when you are.", $name, $name{$slot} || "Team $slot")
+                                  : sprintf("%s asked to join %s: the organiser accepts each player on the website.", $name, $name{$slot} || "Team $slot"));
+}
+
+
+#
+# void _tournament_say (hashref tournament, string text)
+#
+# Said on the servers of a tournament in its early start.
+#
+
+sub _tournament_say
+{
+    my ($t, $text) = @_;
+    _match_say(HLZ::server($_), $text) foreach @{$t->{addrs} || []};
+}
+
+
+#
+# hashref _tournament_settings (string json)
+#
+# The settings of a tournament as the web pages wrote them (hlstats_Tournaments.settings), with the defaults and
+# the limits the web pages have (tournamentSettings() of the Matches plugin of the website). undef when it is not JSON.
+#
+
+sub _tournament_settings
+{
+    my ($json) = @_;
+
+    my $raw = eval { Mojo::JSON::from_json($json) };
+    return undef unless ref($raw) eq 'HASH';
+
+    my $int = sub {
+        my ($key, $min, $max, $default) = @_;
+        my $value = $raw->{$key};
+        $value = $default unless defined $value && !ref($value) && $value =~ /^\d+$/;
+        return $value < $min ? $min : $value > $max ? $max : $value + 0;
+    };
+    my $word = sub {
+        my ($key, $default, @allowed) = @_;
+        my $value = $raw->{$key};
+        return $default unless defined $value && !ref($value);
+        return (grep { $_ eq $value } @allowed) ? $value : $default;
+    };
+
+    my $cfg = {
+        classRule      => (defined $raw->{classRule} && !ref($raw->{classRule}) && $raw->{classRule} =~ /^[A-Za-z0-9_]{1,64}$/) ? $raw->{classRule} : 'all',
+        format         => $int->('format', 1, 6, 1),
+        maps           => $int->('maps', 1, 9, 3),
+        minutesPerMap  => $int->('minutesPerMap', 1, 60, 20),
+        winRule        => $word->('winRule', 'bestof', 'points'),
+        ranked         => ($raw->{ranked} && !ref($raw->{ranked}) && $raw->{ranked} ne '0') ? 1 : 0,
+        joinRule       => $word->('joinRule', 'open', 'invite', 'approval'),
+        checkinMinutes => $int->('checkinMinutes', 0, 60, 15),
+        graceMinutes   => $int->('graceMinutes', 1, 60, 10),
+        earlyMinutes   => $int->('earlyMinutes', 0, 60, 0),
+        substitutes    => $int->('substitutes', 0, 6, 0),
+        walkIn         => ($raw->{walkIn} && !ref($raw->{walkIn}) && $raw->{walkIn} ne '0') ? 1 : 0,
+        # Set up outside the hours of its servers by someone the web pages let book outside them: not held to them
+        anyHours       => ($raw->{anyHours} && !ref($raw->{anyHours}) && $raw->{anyHours} ne '0') ? 1 : 0,
+        seeding        => $word->('seeding', 'order', 'random'),
+        roundTimes     => [0, 0, 0, 0],
+        mapList        => [],
+        servers        => [],
+        serverPlan     => {},
+    };
+    $cfg->{finalMaps} = $int->('finalMaps', 1, 9, $cfg->{maps});
+
+    if (ref($raw->{roundTimes}) eq 'ARRAY') {
+        foreach my $left (0 .. 3) {
+            my $ts = $raw->{roundTimes}[$left];
+            $cfg->{roundTimes}[$left] = $ts + 0 if defined $ts && !ref($ts) && $ts =~ /^\d{1,10}$/;
+        }
+    }
+    foreach my $map (ref($raw->{mapList}) eq 'ARRAY' ? @{$raw->{mapList}} : ()) {
+        push @{$cfg->{mapList}}, $map if defined $map && !ref($map) && $map =~ /^[A-Za-z0-9_\-\.\/]{1,64}$/ && @{$cfg->{mapList}} < 9;
+    }
+    foreach my $id (ref($raw->{servers}) eq 'ARRAY' ? @{$raw->{servers}} : ()) {
+        push @{$cfg->{servers}}, $id + 0 if defined $id && !ref($id) && $id =~ /^\d{1,10}$/ && @{$cfg->{servers}} < 32;
+    }
+    # The server its organiser gave a match: "round:position" => serverId
+    if (ref($raw->{serverPlan}) eq 'HASH') {
+        foreach my $key (keys %{$raw->{serverPlan}}) {
+            my $id = $raw->{serverPlan}{$key};
+            $cfg->{serverPlan}{$key} = $id + 0 if $key =~ /^\d{1,2}:\d{1,2}$/ && defined $id && !ref($id) && $id =~ /^\d{1,10}$/;
+        }
+    }
+    return $cfg;
+}
+
+
+#
+# string _tournament_rules (hashref cfg, int maps)
+#
+# The rules of a match of a tournament, as hlstats_Matches.settings holds them.
+#
+
+sub _tournament_rules
+{
+    my ($cfg, $maps) = @_;
+    my %rules = map { $_ => $cfg->{$_} } qw(classRule format minutesPerMap winRule ranked joinRule checkinMinutes graceMinutes walkIn earlyMinutes);
+    $rules{maps} = $maps + 0;
+    return Mojo::JSON::to_json(\%rules);
+}
+
+
+#
+# list _tournament_maps (hashref cfg, int round, int rounds)
+#
+# The maps of a match of a round, from the list of the tournament: each round moves on in the list (and starts
+# over at its end), the final is played on its first maps.
+#
+
+sub _tournament_maps
+{
+    my ($cfg, $round, $rounds) = @_;
+
+    my @list = @{$cfg->{mapList}};
+    return () unless @list;
+    my $final = $round >= $rounds ? 1 : 0;
+    my $count = $final ? $cfg->{finalMaps} : $cfg->{maps};
+    my $from  = $final ? 0 : ($round - 1) * $cfg->{maps};
+    return map { $list[($from + $_) % @list] } 0 .. $count - 1;
+}
+
+
+#
+# void _tournament_cancel (hashref tournament, int now, string reason)
+#
+# A tournament that cannot start. reason is a keyword the web pages put into words.
+#
+
+sub _tournament_cancel
+{
+    my ($t, $now, $reason) = @_;
+    HLZ::execute("UPDATE hlstats_Tournaments SET state = 'cancelled', stateReason = ?, updatedAt = ? WHERE tournamentId = ? AND state = 'registration'",
+        $reason, $now, $t->{tournamentId});
+    HLZ::log("Tournament $t->{tournamentId}: cancelled at its start time ($reason)");
+    return 0;
+}
+
+
+#
+# int _tournament_start (hashref tournament, int now)
+#
+# The start time of a tournament has come: its registration closes and its bracket is drawn from the teams that
+# have an accepted player, seeded in the order of their slots or at random; the best seeds of a bracket that is
+# not full get a bye. 1 when the tournament runs from here on.
+#
+# startedAt is the mark of the daemon that draws it (two daemons can share a database): the bracket is written
+# by one statement, then the tournament is 'running'. A daemon that stopped in between is taken over after a
+# minute, and the bracket that is there is kept.
+#
+
+sub _tournament_start
+{
+    my ($t, $now) = @_;
+
+    my $id  = $t->{tournamentId};
+    my $cfg = $t->{cfg};
+    return _tournament_cancel($t, $now, 'settings') unless $cfg;
+
+    return 0 if $t->{startedAt} && $t->{startedAt} > $now - 60;
+    my $mine = HLZ::execute("UPDATE hlstats_Tournaments SET startedAt = ? WHERE tournamentId = ? AND state = 'registration' AND startedAt = ?",
+        $now, $id, $t->{startedAt});
+    return 0 unless $mine && $mine > 0;
+
+    my $sth = HLZ::query("SELECT COUNT(*) FROM hlstats_Matches WHERE tournamentId = ? AND round > 0", $id);
+    return 0 unless $sth;
+    my ($drawn) = $sth->fetchrow_array;
+    $sth->finish;
+
+    if (!$drawn) {
+        $sth = HLZ::query("
+            SELECT tt.team, tt.name
+            FROM hlstats_Tournament_Teams AS tt
+            WHERE tt.tournamentId = ?
+              AND EXISTS (SELECT 1 FROM hlstats_Tournament_Players AS tp
+                          WHERE tp.tournamentId = tt.tournamentId AND tp.team = tt.team AND tp.approved = 1)
+            ORDER BY tt.team
+        ", $id);
+        return 0 unless $sth;
+        my (@in_play, %name);
+        while (my ($slot, $name) = $sth->fetchrow_array) {
+            push @in_play, $slot;
+            $name{$slot} = defined $name ? $name : '';
+        }
+        $sth->finish;
+
+        # With walk-ins, a team slot nobody registered in plays too, to have two teams: anyone on the server fills it
+        # (_match_walk_in())
+        if (@in_play < 2 && $cfg->{walkIn}) {
+            $sth = HLZ::query("SELECT team, name FROM hlstats_Tournament_Teams WHERE tournamentId = ? ORDER BY team", $id);
+            return 0 unless $sth;
+            while (@in_play < 2 && (my ($slot, $name) = $sth->fetchrow_array)) {
+                next if grep { $_ == $slot } @in_play;
+                push @in_play, $slot;
+                $name{$slot} = defined $name ? $name : '';
+            }
+            $sth->finish;
+            @in_play = sort { $a <=> $b } @in_play;
+        }
+
+        return _tournament_cancel($t, $now, 'teams') if @in_play < 2;
+        return _tournament_cancel($t, $now, 'maps')  unless @{$cfg->{mapList}};
+
+        @in_play = List::Util::shuffle(@in_play) if $cfg->{seeding} eq 'random';
+
+        my $size = 2;
+        $size *= 2 while $size < @in_play;
+        my $rounds = 0;
+        $rounds++ while (1 << $rounds) < $size;
+
+        # seed => team slot
+        my %by_seed;
+        foreach my $i (0 .. $#in_play) {
+            $by_seed{$i + 1} = $in_play[$i];
+            HLZ::execute("UPDATE hlstats_Tournament_Teams SET seed = ? WHERE tournamentId = ? AND team = ?", $i + 1, $id, $in_play[$i]);
+        }
+
+        # The seeds top to bottom: 1 meets the last one, 2 the one before, and 1 and 2 can only meet in the final
+        my @order = (1);
+        while (@order < $size) {
+            my $n = @order * 2;
+            @order = map { ($_, $n + 1 - $_) } @order;
+        }
+
+        my $title = defined $t->{title} ? $t->{title} : '';
+        $title = substr($title, 0, 90);
+        my (@values, @bind);
+        foreach my $round (1 .. $rounds) {
+            my $count = $size >> $round;
+            my $left  = $rounds - $round;
+            my $name  = $left == 0 ? "Final" : $left == 1 ? "Semi-final" : $left == 2 ? "Quarter-final" : "Round $round";
+            my $rules = _tournament_rules($cfg, $round == $rounds ? $cfg->{finalMaps} : $cfg->{maps});
+            foreach my $pos (1 .. $count) {
+                my ($slot1, $slot2) = (0, 0);
+                if ($round == 1) {
+                    $slot1 = $by_seed{$order[2 * $pos - 2]} || 0;
+                    $slot2 = $by_seed{$order[2 * $pos - 1]} || 0;
+                }
+                # A bye: the team goes on without a match
+                my $bye = ($round == 1 && (!$slot1 || !$slot2)) ? 1 : 0;
+                push @values, "(?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                push @bind, $t->{game}, "$title: $name" . ($count > 1 ? " $pos" : ''), $t->{organiser},
+                    $bye ? 'finished' : 'pending', $bye ? 'bye' : '', $rules,
+                    $slot1 ? $name{$slot1} : '', $slot2 ? $name{$slot2} : '',
+                    $bye ? ($slot1 ? 1 : 2) : 0, $id, $round, $pos, $slot1, $slot2, $now, $now;
+            }
+        }
+        my $written = HLZ::execute("
+            INSERT INTO hlstats_Matches
+                (game, serverId, title, organiser, startTime, reservedUntil, state, stateReason, settings, team1Name, team2Name,
+                 winner, tournamentId, round, bracketPos, team1Slot, team2Slot, createdAt, updatedAt)
+            VALUES " . join(', ', @values), @bind);
+        die "the bracket could not be written\n" unless $written && $written > 0;
+        HLZ::log("Tournament $id: started with " . scalar(@in_play) . " teams, $rounds round(s)");
+    }
+
+    HLZ::execute("UPDATE hlstats_Tournaments SET state = 'running', startedAt = ?, updatedAt = ? WHERE tournamentId = ? AND state = 'registration'", $now, $now, $id);
+    $t->{state} = 'running';
+    $t->{fresh} = 1;
+    return 1;
+}
+
+
+#
+# void _tournament_sync (hashref tournament, int now)
+#
+# A tournament that runs. In the order of the rounds: a match the daemon gave up (nobody came, the server was
+# down) or its organiser stopped waits for the organiser, who sets a new time or decides it; the winner of a match
+# moves on to the next round; the winner of the final wins the tournament. Then every match whose two teams are
+# known gets a server and a time, and a match that waits for a server that is free now is played sooner.
+#
+
+sub _tournament_sync
+{
+    my ($t, $now) = @_;
+
+    my $id  = $t->{tournamentId};
+    my $sth = HLZ::query("
+        SELECT matchId, round, bracketPos, state, stateReason, winner, team1Slot, team2Slot, serverId, startTime,
+               reservedUntil, reservedBy
+        FROM hlstats_Matches
+        WHERE tournamentId = ? AND round > 0
+        ORDER BY round, bracketPos
+    ", $id);
+    return unless $sth;
+    my (%at, @matches, $last);
+    while (my $row = $sth->fetchrow_hashref) {
+        my $m = { %$row };
+        push @matches, $m;
+        $at{$m->{round}}{$m->{bracketPos}} = $m;
+        $last = $m->{round};
+    }
+    $sth->finish;
+    return unless @matches;
+
+    my %name;
+    foreach my $m (@matches) {
+        if ($m->{state} eq 'cancelled') {
+            next if $m->{stateReason} eq 'tournament';
+            my $reason = $m->{stateReason} ne '' ? $m->{stateReason} : 'cancelled';
+            my $back = HLZ::execute("
+                UPDATE hlstats_Matches
+                SET state = 'pending', stateReason = ?, serverId = 0, startTime = 0, reservedUntil = 0, currentMap = 0,
+                    score1 = 0, score2 = 0, mapsWon1 = 0, mapsWon2 = 0, winner = 0, reservedBy = '', updatedAt = ?
+                WHERE matchId = ? AND state = 'cancelled'
+            ", $reason, $now, $m->{matchId});
+            if ($back && $back > 0) {
+                HLZ::execute("DELETE FROM hlstats_Match_Players WHERE matchId = ?", $m->{matchId});
+                HLZ::execute("DELETE FROM hlstats_Match_Maps WHERE matchId = ?", $m->{matchId});
+                HLZ::log("Tournament $id: match $m->{matchId} waits for its organiser ($reason)");
+            }
+            $m->{state}       = 'pending';
+            $m->{stateReason} = $reason;
+            next;
+        }
+
+        next unless $m->{state} eq 'finished' || $m->{state} eq 'forfeit';
+        my $winner = $m->{winner};
+        next unless $winner == 1 || $winner == 2;
+        my $slot = $m->{"team${winner}Slot"} or next;
+
+        if ($m->{round} == $last) {
+            my $over = HLZ::execute("
+                UPDATE hlstats_Tournaments SET state = 'finished', winnerTeam = ?, finishedAt = ?, updatedAt = ?
+                WHERE tournamentId = ? AND state = 'running'
+            ", $slot, $now, $now, $id);
+            HLZ::log("Tournament $id: finished, team $slot wins") if $over && $over > 0;
+            return;
+        }
+
+        my $side = $m->{bracketPos} % 2 ? 1 : 2;
+        my $next = $at{$m->{round} + 1}{int(($m->{bracketPos} + 1) / 2)} or next;
+        next unless $next->{state} eq 'pending' && $next->{"team${side}Slot"} != $slot;
+        if (!%name) {
+            my $names = HLZ::query("SELECT team, name FROM hlstats_Tournament_Teams WHERE tournamentId = ?", $id) or return;
+            while (my ($team, $name) = $names->fetchrow_array) {
+                $name{$team} = defined $name ? $name : '';
+            }
+            $names->finish;
+        }
+        HLZ::execute("UPDATE hlstats_Matches SET team${side}Slot = ?, team${side}Name = ?, updatedAt = ? WHERE matchId = ? AND state = 'pending'",
+            $slot, defined $name{$slot} ? $name{$slot} : '', $now, $next->{matchId});
+        $next->{"team${side}Slot"} = $slot;
+    }
+
+    # Each match of a round that is played (not a bye) has its turn on the servers: the k-th one is played on the
+    # k-th server, unless its organiser gave it one (tournamentServerPlan() of the web pages counts them the same)
+    my %turn;
+    foreach my $m (@matches) {
+        next if $m->{stateReason} eq 'bye';
+        $m->{turn} = $turn{$m->{round}}++ || 0;
+    }
+
+    # A server and a time for the matches that can be played. One that has a reason to wait (its last try failed,
+    # it is to be played again) is left to the organiser.
+    my @servers;
+    foreach my $m (@matches) {
+        next unless $m->{state} eq 'pending' && $m->{team1Slot} && $m->{team2Slot} && $m->{stateReason} eq '';
+        @servers = _tournament_servers($t) unless @servers;
+        _tournament_book($t, $m, $last, \@servers, $now);
+    }
+
+    # Booked behind another match, which is over sooner than its time slot: when its players are all on the server
+    # already, it is played in a minute. Else it keeps the time its players were told.
+    foreach my $m (sort { $a->{startTime} <=> $b->{startTime} } @matches) {
+        next unless ($m->{state} eq 'scheduled' || $m->{state} eq 'checkin') && $m->{reservedBy} eq 'auto';
+        next unless $m->{startTime} > $now + 120;
+        my $length = $m->{reservedUntil} - $m->{startTime};
+        my $start  = _tournament_free($m->{serverId}, $now + 60, $length, $m->{matchId}, $t->{cfg}{anyHours});
+        next unless defined $start && $start < $m->{startTime} - 60;
+        next unless _tournament_all_here($m);
+        my $moved = HLZ::execute("
+            UPDATE hlstats_Matches SET startTime = ?, reservedUntil = ?, updatedAt = ?
+            WHERE matchId = ? AND state IN ('scheduled', 'checkin') AND startTime = ?
+        ", $start, $start + $length, $now, $m->{matchId}, $m->{startTime});
+        HLZ::log("Tournament $id: match $m->{matchId} is played sooner, its server is free and its players are there") if $moved && $moved > 0;
+    }
+}
+
+
+#
+# int _tournament_all_here (hashref match)
+#
+# Whether every player of a match that has a server is on that server now (2 players at least).
+#
+
+sub _tournament_all_here
+{
+    my ($m) = @_;
+
+    my $sth = HLZ::query("
+        SELECT mp.steamId, CONCAT(s.address, ':', s.port)
+        FROM hlstats_Match_Players AS mp
+        JOIN hlstats_Servers AS s ON s.serverId = ?
+        WHERE mp.matchId = ? AND mp.role = 'player'
+    ", $m->{serverId}, $m->{matchId});
+    return 0 unless $sth;
+    my (@players, $addr);
+    while (my ($steam_id, $server_addr) = $sth->fetchrow_array) {
+        push @players, $steam_id;
+        $addr = $server_addr;
+    }
+    $sth->finish;
+    return 0 unless @players >= 2 && defined $addr;
+
+    my $server = HLZ::server($addr) or return 0;
+    my %here = map { $_->{uniqueid} => 1 } grep { $_ && defined $_->{uniqueid} } HLZ::players($server);
+    return (grep { !$here{$_} } @players) ? 0 : 1;
+}
+
+
+#
+# list _tournament_servers (hashref tournament)
+#
+# The servers the matches of a tournament are played on: the ones its organiser picked that the admins still
+# allow matches on (Admin > Plugins > Matches), or all the ones of its game when none is left. Each is [serverId, address].
+#
+
+sub _tournament_servers
+{
+    my ($t) = @_;
+
+    my $sth = HLZ::query("
+        SELECT s.serverId, CONCAT(s.address, ':', s.port)
+        FROM hlstats_Match_Servers AS ms
+        JOIN hlstats_Servers AS s ON s.serverId = ms.serverId
+        WHERE s.game = ?
+        ORDER BY s.name, s.serverId
+    ", $t->{game});
+    return () unless $sth;
+    my @all;
+    while (my @row = $sth->fetchrow_array) {
+        push @all, [@row];
+    }
+    $sth->finish;
+
+    my %picked = map { $_ => 1 } @{$t->{cfg}{servers}};
+    my @mine   = grep { $picked{$_->[0]} } @all;
+    return @mine ? @mine : @all;
+}
+
+
+#
+# void _match_hours (int now)
+#
+# Reads the openings of the servers the web pages wrote (hlstats_Match_Settings, hours_open), once a minute. None
+# when the pages never wrote them: every server is open at any time.
+#
+
+sub _match_hours
+{
+    my ($now) = @_;
+    return if $now < $match_hours_next;
+    $match_hours_next  = $now + $MATCH_HOURS_EVERY;
+    %match_hours       = ();
+    $match_hours_until = 0;
+
+    my $sth = HLZ::query("SHOW TABLES LIKE 'hlstats_Match_Settings'");
+    return unless $sth;
+    my ($table) = $sth->fetchrow_array;
+    $sth->finish;
+    return unless $table;
+
+    $sth = HLZ::query("SELECT value FROM hlstats_Match_Settings WHERE keyname = 'hours_open'");
+    return unless $sth;
+    my ($json) = $sth->fetchrow_array;
+    $sth->finish;
+    return unless defined $json && $json ne '';
+
+    my $data = eval { Mojo::JSON::from_json($json) };
+    return unless ref($data) eq 'HASH' && ref($data->{servers}) eq 'HASH';
+    foreach my $server_id (keys %{$data->{servers}}) {
+        my $list = $data->{servers}{$server_id};
+        next unless ref($list) eq 'ARRAY';
+        $match_hours{int($server_id)} = [
+            sort { $a->[0] <=> $b->[0] }
+            map  { [int($_->[0]), int($_->[1])] }
+            grep { ref($_) eq 'ARRAY' && @$_ == 2 } @$list
+        ];
+    }
+    $match_hours_until = int($data->{until} || 0);
+}
+
+
+#
+# bool _match_open_now (int serverId, int now)
+#
+# Whether a server is open for matches now (its hours, Admin > Plugins > Matches): always one without hours, or past
+# what the web pages wrote.
+#
+
+sub _match_open_now
+{
+    my ($server_id, $now) = @_;
+
+    my $list = $match_hours{$server_id || 0};
+    return 1 unless $list && $now < $match_hours_until;
+    foreach my $w (@$list) {
+        return 1 if $w->[0] <= $now && $now < $w->[1];
+    }
+    return 0;
+}
+
+
+#
+# int _tournament_open (int serverId, int start, int length)
+#
+# The first time from start on at which a server is open for length seconds (its hours, Admin > Plugins > Matches): start
+# for a server without hours, or past what the web pages wrote. undef when it has no opening that long.
+#
+
+sub _tournament_open
+{
+    my ($server_id, $start, $length) = @_;
+
+    my $list = $match_hours{$server_id};
+    return $start unless $list;
+    return $start if $start + $length > $match_hours_until;
+    foreach my $w (@$list) {
+        my $from = $w->[0] > $start ? $w->[0] : $start;
+        return $from if $w->[1] - $from >= $length;
+    }
+    return undef;
+}
+
+
+#
+# int _tournament_free (int serverId, int start, int length, int matchId, int anyHours)
+#
+# The first time from start on at which a server is free for length seconds, not counting the match itself, within
+# its hours (any time with anyHours). undef when it is taken, or closed, as far as one can see.
+#
+
+sub _tournament_free
+{
+    my ($server_id, $start, $length, $match_id, $any_hours) = @_;
+
+    foreach (1 .. 50) {
+        $start = _tournament_open($server_id, $start, $length) unless $any_hours;
+        return undef unless defined $start;
+        # Among the matches of the server that start in the week before: no time slot is that long (9 maps of
+        # an hour at most), and the matches of all its history are not read each time
+        my $sth = HLZ::query("
+            SELECT MAX(reservedUntil) FROM hlstats_Matches
+            WHERE serverId = ? AND matchId <> ? AND state NOT IN ('finished', 'cancelled', 'forfeit', 'pending')
+              AND startTime < ? AND startTime > ? AND reservedUntil > ?
+        ", $server_id, $match_id, $start + $length, $start - 7 * 86400, $start);
+        return undef unless $sth;
+        my ($until) = $sth->fetchrow_array;
+        $sth->finish;
+        return $start unless $until;
+        $start = $until;
+    }
+    return undef;
+}
+
+
+#
+# void _tournament_book (hashref tournament, hashref match, int rounds, arrayref servers, int now)
+#
+# A server and a time for a match of a bracket whose two teams are known: at the date its organiser gave its
+# round if there is one to come, else as soon as possible (at once when the tournament starts, after a few
+# minutes between two rounds); on the server its organiser gave it, else its turn on the servers of the tournament.
+# The match is 'scheduled' with
+# its maps and its players: _match_poll() takes it from there.
+#
+
+sub _tournament_book
+{
+    my ($t, $m, $rounds, $servers, $now) = @_;
+
+    my $id  = $m->{matchId};
+    my $cfg = $t->{cfg};
+    my $waits = sub {
+        my ($reason) = @_;
+        HLZ::execute("UPDATE hlstats_Matches SET stateReason = ?, updatedAt = ? WHERE matchId = ? AND state = 'pending'", $reason, $now, $id);
+        $m->{stateReason} = $reason;
+        HLZ::log("Tournament $t->{tournamentId}: match $id cannot be given a server ($reason)");
+    };
+
+    my @maps = _tournament_maps($cfg, $m->{round}, $rounds);
+    return $waits->('maps')     unless @maps;
+    return $waits->('noserver') unless @$servers;
+
+    # When: the first round at the start time of the tournament (drawn before it for an early start), a round to
+    # come at the date its organiser gave it; else as soon as possible
+    my $length  = (@maps * ($cfg->{minutesPerMap} + $MATCH_WARMUP_MINUTES) + $cfg->{graceMinutes}) * 60;
+    my $planned = $m->{round} > 1 ? ($cfg->{roundTimes}[$rounds - $m->{round}] || 0) : ($t->{plannedStart} || 0);
+    my $dated   = $planned > $now + ($m->{round} > 1 ? $TOURNAMENT_LEAD : 0) ? 1 : 0;
+    my $wanted  = $dated ? $planned : ($t->{fresh} && $m->{round} == 1) ? $now : $now + $TOURNAMENT_LEAD;
+
+    # Its server: the one its organiser gave it, else its turn on the servers of the tournament. On that server, as
+    # soon as it is free from the time wanted on: the matches of a server are played one after the other.
+    my $best;
+    my $given = $cfg->{serverPlan}{"$m->{round}:$m->{bracketPos}"};
+    if ($given) {
+        ($best) = grep { $_->[0] == $given } @$servers;
+    }
+    $best ||= $servers->[($m->{turn} || 0) % scalar(@$servers)];
+    my $start = _tournament_free($best->[0], $wanted, $length, $id, $cfg->{anyHours});
+    return $waits->('noserver') unless defined $start && $start < $now + 60 * 86400;
+
+    my $booked = HLZ::execute("
+        UPDATE hlstats_Matches
+        SET state = 'scheduled', stateReason = '', serverId = ?, startTime = ?, reservedUntil = ?, currentMap = 0,
+            settings = ?, reservedBy = ?, updatedAt = ?
+        WHERE matchId = ? AND state = 'pending'
+    ", $best->[0], $start, $start + $length, _tournament_rules($cfg, scalar(@maps)), $dated ? 'date' : 'auto', $now, $id);
+    return unless $booked && $booked > 0;
+
+    HLZ::execute("DELETE FROM hlstats_Match_Maps WHERE matchId = ?", $id);
+    foreach my $i (0 .. $#maps) {
+        HLZ::execute("INSERT INTO hlstats_Match_Maps (matchId, mapOrder, map) VALUES (?, ?, ?)", $id, $i + 1, $maps[$i]);
+    }
+
+    # Its players: the first of each team play (as many as the format says, in the order they registered), the
+    # others are its substitutes
+    HLZ::execute("DELETE FROM hlstats_Match_Players WHERE matchId = ?", $id);
+    my $sth = HLZ::query("
+        SELECT tp.steamId, IFNULL(u.playerId, tp.playerId), tp.team
+        FROM hlstats_Tournament_Players AS tp
+        LEFT JOIN hlstats_PlayerUniqueIds AS u ON u.uniqueId = tp.steamId AND u.game = ?
+        WHERE tp.tournamentId = ? AND tp.approved = 1 AND tp.team IN (?, ?)
+        ORDER BY tp.joinedAt, tp.steamId
+    ", $t->{game}, $t->{tournamentId}, $m->{team1Slot}, $m->{team2Slot});
+    if ($sth) {
+        my (@players, %count);
+        while (my @row = $sth->fetchrow_array) {
+            push @players, [@row];
+        }
+        $sth->finish;
+        foreach my $p (@players) {
+            my $side = $p->[2] == $m->{team1Slot} ? 1 : 2;
+            my $role = $count{$side}++ < $cfg->{format} ? 'player' : 'substitute';
+            HLZ::execute("
+                INSERT IGNORE INTO hlstats_Match_Players (matchId, steamId, playerId, team, role, joinedAt)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ", $id, $p->[0], $p->[1], $side, $role, $now);
+        }
+    }
+
+    $m->{state}         = 'scheduled';
+    $m->{serverId}      = $best->[0];
+    $m->{startTime}     = $start;
+    $m->{reservedUntil} = $start + $length;
+    $m->{reservedBy}    = $dated ? 'date' : 'auto';
+    HLZ::log("Tournament $t->{tournamentId}: match $id is booked on $best->[1] for " . scalar(localtime($start)));
+}
+
+
+#
+# void _match_say (object server, string text)
+#
+# A line to everybody on the server, whatever its broadcast settings.
+#
+
+sub _match_say
+{
+    my ($server, $text) = @_;
+    return unless $server;
+    HLZ::say($server, "HLstatsZ Match - " . $text);
+}
+
+
+#
+# string _match_clean (string text)
+#
+# A title or a team name as it can go through the server console: no quote, no semicolon, no control character.
+#
+
+sub _match_clean
+{
+    my ($text) = @_;
+    $text = '' unless defined $text;
+    $text =~ s/[\x00-\x1f\x7f";]//g;
+    return substr($text, 0, 64);
+}
+
+
+#
+# void _match_fill (hashref match, object server, int now, hashref present)
+#
+# Warm-up, the grace minutes over: a player who is not on the server gives the place to a substitute of the team
+# who is. present: the players on the server, by Steam ID.
+#
+
+sub _match_fill
+{
+    my ($m, $server, $now, $present) = @_;
+    return unless %{$m->{bench}};
+
+    foreach my $out (grep { !$_->{present} } map { $m->{players}{$_} } sort keys %{$m->{players}}) {
+        my ($in) = grep { $_->{team} == $out->{team} && $present->{$_->{steamid}} }
+                   map { $m->{bench}{$_} } sort keys %{$m->{bench}};
+        _match_replace($m, $server, $now, $out, $present->{$in->{steamid}}) if $in;
+    }
+}
+
+
+#
+# void _match_invite (hashref match, object server, int now, int away)
+#
+# With walk-ins, once a minute from the start time of the match on, while players of it are not there: how anyone
+# on the server takes a place.
+#
+
+sub _match_invite
+{
+    my ($m, $server, $now, $free) = @_;
+    $m->{next_join} = $now + $MATCH_JOIN_EVERY;
+    _match_say($server, sprintf("%d place%s free: type !join in chat to play.", $free, $free > 1 ? "s are" : " is"));
+}
+
+
+#
+# void _match_walk_in (hashref match, object server, object player)
+#
+# "join" in chat. When the match takes walk-ins ("walkIn" in its rules), from its start time on (warm-up or live),
+# somebody on the server who is not a player of the match takes the place of one who is not there: on the team that
+# misses the most players, or on their own team for a substitute.
+#
+
+sub _match_walk_in
+{
+    my ($m, $server, $player) = @_;
+
+    my $now = int(time());
+    my $id  = $player->{uniqueid};
+    return unless $m->{cfg}{walkIn} && defined $id && $id =~ /^[01]:\d+$/;
+    return if $m->{players}{$id};
+
+    if ($now < $m->{start}) {
+        _match_say($server, sprintf("The places of %s are free from its start time on, in %d min.", $m->{title}, int(($m->{start} - $now + 59) / 60)));
+        return;
+    }
+
+    # The free places of each side: its players who are not there (as the last look at the server had it, 3 seconds
+    # ago at most), and the places nobody has (a team with fewer players than the match takes, or with nobody)
+    my %missing = (1 => [], 2 => []);
+    foreach my $p (map { $m->{players}{$_} } sort keys %{$m->{players}}) {
+        push @{$missing{$p->{team}}}, $p unless $p->{present};
+    }
+    my %free = map { $_ => scalar(@{$missing{$_}}) + _match_short($m, $_) } 1, 2;
+    my $team = $m->{bench}{$id} ? $m->{bench}{$id}{team} : ($free{2} > $free{1} ? 2 : 1);
+    if (!$free{$team}) {
+        _match_say($server, "No place is free: the players of the match are here.");
+        return;
+    }
+    # A place nobody has first; else the one of a player who is not there
+    if (_match_short($m, $team)) {
+        _match_seat($m, $server, $now, $team, $player);
+        _match_say($server, sprintf("%s plays for %s.", _match_clean($player->{name}), $m->{team_name}{$team}));
+        HLZ::log("Match $m->{id}: $id takes a free place in team $team", 1, $m->{addr});
+        _match_plugin($m, $server, $now);
+        return;
+    }
+    _match_replace($m, $server, $now, $missing{$team}[0], $player);
+}
+
+
+#
+# int _match_short (hashref match[, int side])
+#
+# With walk-ins, the places of a side (of both when none is given) that nobody has: the players a match takes on a
+# side (1v1, 2v2...) less the ones it has, there or not. 0 without walk-ins.
+#
+
+sub _match_short
+{
+    my ($m, $only) = @_;
+    return 0 unless $m->{cfg}{walkIn};
+    my $short = 0;
+    foreach my $side ($only ? ($only) : (1, 2)) {
+        my $has = scalar(grep { $_->{team} == $side } values %{$m->{players}});
+        $short += $m->{cfg}{format} - $has if $has < $m->{cfg}{format};
+    }
+    return $short;
+}
+
+
+#
+# void _match_replace (hashref match, object server, int now, hashref out, object player)
+#
+# A player of the server takes the place of a player of the match: the one who leaves becomes a substitute of the
+# team (and keeps what they did in the match), the one who comes plays from here on. In a tournament, the newcomer
+# joins the team for the rest of it. The server's plugin is told at once.
+#
+
+sub _match_replace
+{
+    my ($m, $server, $now, $out, $player) = @_;
+
+    delete $m->{players}{$out->{steamid}};
+    $out->{ready}   = 0;
+    $out->{present} = 0;
+    $m->{bench}{$out->{steamid}} = $out;
+    HLZ::execute("UPDATE hlstats_Match_Players SET role = 'substitute', ready = 0 WHERE matchId = ? AND steamId = ?", $m->{id}, $out->{steamid});
+
+    _match_seat($m, $server, $now, $out->{team}, $player);
+    HLZ::log("Match $m->{id}: $player->{uniqueid} takes the place of $out->{steamid} in team $out->{team}", 1, $m->{addr});
+    _match_say($server, sprintf("%s plays for %s, in the place of a player who did not come.", _match_clean($player->{name}), $m->{team_name}{$out->{team}}));
+    _match_plugin($m, $server, $now);
+}
+
+
+#
+# void _match_seat (hashref match, object server, int now, int side, object player)
+#
+# A player of the server plays for a side of the match from now on (what he did before as a substitute stays his).
+# In a tournament, he joins its team for the rest of it.
+#
+
+sub _match_seat
+{
+    my ($m, $server, $now, $side, $player) = @_;
+
+    my $id = $player->{uniqueid};
+    my $in = delete $m->{bench}{$id} || {
+        steamid => $id, playerid => undef, kills => 0, deaths => 0, headshots => 0, suicides => 0, teamkills => 0,
+        best_streak => 0, ranking => 0, seconds => 0, disconnects => 0,
+    };
+    $in->{team}       = $side;
+    $in->{playerid} ||= $player->{playerid};
+    $in->{ready}      = 0;
+    $in->{streak}     = 0;
+    $in->{present}    = 1;
+    $in->{dirty}      = 1;
+    $m->{players}{$id} = $in;
+
+    HLZ::execute("
+        INSERT INTO hlstats_Match_Players (matchId, steamId, playerId, team, role, joinedAt)
+        VALUES (?, ?, ?, ?, 'player', ?)
+        ON DUPLICATE KEY UPDATE team = VALUES(team), role = 'player', ready = 0
+    ", $m->{id}, $id, $in->{playerid}, $side, $now);
+
+    if ($m->{tournament}) {
+        HLZ::execute("
+            INSERT IGNORE INTO hlstats_Tournament_Players (tournamentId, steamId, playerId, name, team, approved, joinedAt)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+        ", $m->{tournament}, $id, $in->{playerid}, _match_clean($player->{name}), $m->{slot}{$side}, $now);
+    }
+}
+
+
+#
+# hashref _match_player (hashref match, object player)
+#
+# The player of the match that a player of its server is, or undef.
+#
+
+sub _match_player
+{
+    my ($m, $player) = @_;
+    return undef unless $m && $player;
+    return $m->{players}{$player->{uniqueid}};
+}
+
+
+#
+# hashref _match_counting (hashref event)
+#
+# The match that is live on the server of an event, or undef: what the hooks of the kills and of the points count for.
+#
+
+sub _match_counting
+{
+    my ($e) = @_;
+    my $m = defined $e->{addr} ? $match_attached{$e->{addr}} : undef;
+    return $m && $m->{counting} ? $m : undef;
+}
+
+
+##
+## The hooks of the kills and of the points. They count while a match is live on the server (_match_counting())
+##
+
+#
+# int _match_score (hashref player of the match)
+#
+# His match points: a kill is one, a suicide or a team kill one less, as the games count their frags.
+#
+
+sub _match_score
+{
+    my ($p) = @_;
+    return $p->{kills} - $p->{suicides} - $p->{teamkills};
+}
+
+
+#
+# void match_kill (hashref event)
+#
+# The hook kill, for every kill the game server writes, before the daemon counts it (or not): the score of the match.
+# A kill between the two sides is a match point for the side of the killer, and the two are told it in the score of
+# the match: "Ann (23) got 1 match point for killing Bob (2)". A kill of a team mate is one less for his side.
+#
+
+sub match_kill
+{
+    my ($e) = @_;
+    my $m = _match_counting($e) or return;
+    my $k = _match_player($m, $e->{killer}) or return;
+    my $v = _match_player($m, $e->{victim}) or return;
+    # (TF2's Dead Ringer: the victim only looks dead)
+    return if ref($e->{properties}) eq 'HASH' && defined $e->{properties}{customkill} && $e->{properties}{customkill} eq 'feign_death';
+
+    if ($k->{team} == $v->{team}) {
+        $k->{teamkills}++;
+        $k->{dirty} = 1;
+        $m->{map_score}{$k->{team}}--;
+        return;
+    }
+
+    $k->{kills}++;
+    $k->{headshots}++ if $e->{headshot};
+    $k->{streak}++;
+    $k->{best_streak} = $k->{streak} if $k->{streak} > $k->{best_streak};
+    $k->{dirty} = 1;
+
+    $v->{deaths}++;
+    $v->{streak} = 0;
+    $v->{dirty}  = 1;
+
+    $m->{map_score}{$k->{team}}++;
+    HLZ::kill_score(1, 'match point', _match_score($k), _match_score($v));
+}
+
+
+#
+# void match_suicide (hashref event)
+#
+# The hook suicide: one less for the side of the player.
+#
+
+sub match_suicide
+{
+    my ($e) = @_;
+    my $m = _match_counting($e) or return;
+    my $p = _match_player($m, $e->{player}) or return;
+    $p->{suicides}++;
+    $p->{streak} = 0;
+    $p->{dirty}  = 1;
+    $m->{map_score}{$p->{team}}--;
+}
+
+
+#
+# void match_ranking (hashref event)
+#
+# The hooks kill_counted, teamkill_counted, suicide_counted and points: the points of the public ranking the daemon
+# gave or took (for a kill between two players of the match, a team kill, a suicide, an action), in a match that
+# counts for it. Each player of the match adds his own up. They are not the score of the match.
+#
+
+sub match_ranking
+{
+    my ($e) = @_;
+    my $m = _match_counting($e) or return;
+
+    if ($e->{event} eq 'kill_counted' || $e->{event} eq 'teamkill_counted') {
+        my $k = _match_player($m, $e->{killer}) or return;
+        my $v = _match_player($m, $e->{victim}) or return;
+        if ($e->{event} eq 'kill_counted') {
+            $k->{ranking} += $e->{killer_points};
+            $v->{ranking} += $e->{victim_points};
+            $v->{dirty}    = 1;
+        } else {
+            $k->{ranking} += $e->{points};
+        }
+        $k->{dirty} = 1;
+        return;
+    }
+
+    return unless $e->{points};
+    my $p = _match_player($m, $e->{player}) or return;
+    $p->{ranking} += $e->{points};
+    $p->{dirty}    = 1;
+}
+
+
+##
+## The hook of the chat. It is looked at while a match is attached to the server (%match_attached)
+##
+
+#
+# void match_chat (hashref event)
+#
+# The hook chat (the daemon takes the ! off). On a server with a match: "join" (walk-ins, warm-up or live), "ready"
+# and "unready" (or /ready) during warm-up. On a server of a tournament in its early start: "join" and "ready" for it
+# (_tournament_chat()).
+#
+
+sub match_chat
+{
+    my ($e) = @_;
+    my ($server, $player, $message) = @$e{qw(server player message)};
+    return unless $server && $player && defined $message && defined $e->{addr};
+
+    my $m = $match_attached{$e->{addr}};
+    if (!$m) {
+        my $t = $tournament_window{$e->{addr}};
+        _tournament_chat($t, $server, $player, $message) if $t;
+        return;
+    }
+    if ($message =~ /^[\/!]?join$/i) {
+        _match_walk_in($m, $server, $player) if $m->{state} eq 'warmup' || $m->{state} eq 'live';
+        return;
+    }
+    return unless $m->{state} eq 'warmup';
+    return unless $message =~ /^\/?(un|not)?ready$/i;
+    my $ready = defined $1 ? 0 : 1;
+
+    my $p = _match_player($m, $player) or return;
+    return if $p->{ready} == $ready;
+    $p->{ready} = $ready;
+    $p->{dirty} = 1;
+    _match_flush($m, int(time()));
+
+    my $now = int(time());
+    if (($m->{ready_from} || 0) >= ($m->{due} || 0)) {
+        # No early start: ready changes nothing
+        _match_say($server, sprintf("%s: no early start. %s", $m->{title}, _match_when($m, $now, 0)));
+        return;
+    }
+    my $count = scalar(grep { $_->{ready} } values %{$m->{players}});
+    my $all   = scalar(keys %{$m->{players}});
+    _match_say($server, sprintf("%s is %s (%d of %d)", _match_clean($player->{name}), $ready ? "ready" : "not ready", $count, $all));
+    if ($ready && $count == $all && $now < $m->{ready_from}) {
+        # All ready before its early start: live then
+        _match_say($server, sprintf("Everyone is ready: live in %d min.", int(($m->{ready_from} - $now + 59) / 60)));
+    }
+}
+
+
+#
+# string _match_when (hashref match, int now, bool here)
+#
+# What the players are told of when the match goes live: "Live in 5 min when everyone is here, sooner if all type
+# ready." here: they are all there already ("Live in 5 min, sooner if all type ready.").
+#
+
+sub _match_when
+{
+    my ($m, $now, $here) = @_;
+    my $due = $m->{due} || $now;
+    return $here ? "Live now." : "Live as soon as everyone is here." if $due <= $now;
+
+    my $text = sprintf("Live in %d min%s", int(($due - $now + 59) / 60), $here ? "" : " when everyone is here");
+    my $from = $m->{ready_from} || 0;
+    return "$text, sooner if all type ready." if $now >= $from;
+    my $sooner = int(($due - $from) / 60);
+    return $sooner > 0 ? "$text, up to $sooner min sooner if all type ready." : "$text.";
+}
+
+
+1;

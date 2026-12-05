@@ -1,0 +1,1937 @@
+# HLstatsZ - Real-time player and clan rankings and statistics
+# Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+# Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+#
+# HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+# HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+# This version is released under the GNU General Public License v2 or later.
+#
+# For current support and updates:
+#    https://snipezilla.com
+#    https://github.com/SnipeZilla
+#    https://forums.alliedmods.net/forumdisplay.php?f=156
+#
+# Kast: the KAST of each player, the share of his rounds in which he did something for his team: a Kill, an Assist,
+# he Survived, or he was Traded (his killer was killed by a team mate of his a few seconds later). Counted round by
+# round from what the game server logs, with no plugin on the game server: the kills and the deaths, and the hits
+# (mp_logdetail) that make the assists and the damage of a round (ADR). With the MVP of each map: the best KAST,
+# told in game, points of the ranking when the admin gives some, and an action of his (kast_mvp) that the daily award
+# KAST MVP of the game counts. And four daily awards of its own, the best of each day: KAST Assists, KAST ADR, KAST %
+# and KAST Trades. These awards are on the award pages of each game KAST is counted on from the start, with ribbons
+# for the players who won one 5, 10 and 25 times.
+#
+# Strict, as it is counted in Counter-Strike: a round has a start and an end, and each player one life in it. Or not,
+# on the servers the admin says so of (the setting loose), for any game with two sides: where the players come back,
+# each life is a round, and a round needs no end. See came_back().
+#
+# What it tells the other plugins:
+#   Kast.round   a round was counted. players: a list of hashes, playerid, steamid, name, team, kast, k, a, s, t
+#                (1 or 0 each), kills, assists, damage. map, game. lives: 1 when these are lives of a round where the
+#                players come back (not strict): each is one life of its player, who can be there more than once.
+#   Kast.mvp     the MVP of a map. player (his player object, undef when he left), playerid, steamid, name, map, game,
+#                rounds, kast (the percent), adr (undef when the hits are not logged), points (what he was given).
+#
+
+package HLZ::Plugin::Kast;
+
+use strict;
+use warnings;
+use POSIX ();
+
+HLZ::plugin(
+    name        => 'Kast',
+    version     => '1.0.0',
+    api         => 1,
+    author      => 'SnipeZilla',
+    description => 'KAST: the share of his rounds in which a player got a kill or an assist, survived, or was traded. With ADR, trades and the MVP of each map',
+    url         => 'https://github.com/SnipeZilla',
+    # The settings: what each is when nothing was saved, the least and the most it can be. Said here for both sides:
+    # the pages of the plugin on the website read the same list.
+    settings    => {
+        trade         => [5, 1, 15],      # seconds to avenge a team mate: then he was traded
+        assist        => [41, 1, 100],    # the damage that makes an assist (Counter-Strike 2: 41)
+        flash         => [1, 0, 1],       # a flash assist is an assist
+        mvp           => [1, 0, 1],       # the MVP of each map
+        mvp_rounds    => [12, 1, 100],    # rounds a player played on the map to be its MVP
+        mvp_players   => [4, 2, 64],      # players who played that many rounds, for a map to have an MVP
+        mvp_kast      => [70, 0, 100],    # the KAST the MVP needs at least
+        mvp_adr       => [50, 0, 500],    # the ADR the MVP needs at least, where the hits are logged
+        points        => [0, 0, 100],     # points of the ranking for the MVP
+        say           => [1, 0, 1],       # tell the players: the MVP, and !kast
+        summary       => [1, 0, 1],       # tell each player his KAST of the map when it ends
+        logdetail     => [1, 0, 1],       # switch the logging of the hits on, on a server that has it off
+        min_rounds    => [50, 1, 100000], # rounds to be on the ladder
+        keep          => [365, 0, 3650],  # days a line of a day is kept (0: always)
+        award_assists => [1, 0, 1],       # the daily awards: KAST Assists, the most assists of the day
+        award_adr     => [1, 0, 1],       #   KAST ADR, the best ADR of the day
+        award_percent => [1, 0, 1],       #   KAST %, the best KAST of the day
+        award_trades  => [1, 0, 1],       #   KAST Trades, the most trade kills of the day
+        award_rounds  => [15, 1, 1000],   # rounds a player played that day, for KAST ADR and KAST %
+        ribbons       => [1, 0, 1],       # the ribbons of the awards of KAST: won 5, 10 and 25 times
+        days          => [28, 1, 365],    # the pages' own: the days of the second ladder, the form of a player
+        recent_rounds => [20, 1, 100000], #   and the rounds in those days to be on it
+    },
+);
+
+die "it needs HLZ::show(), HLZ::not_counted() and the settings of HLZ::plugin(): update HLstatsZ\n"
+    unless defined &HLZ::show && defined &HLZ::has_table && defined &HLZ::settings && defined &HLZ::not_counted;
+
+# The settings are read again after this many seconds
+my $REFRESH = 60;
+my $TICK    = 15;
+# A player who takes a side this many seconds after the round started still plays it (Counter-Strike lets him spawn)
+my $JOIN_GRACE = 20;
+# The games KAST is counted for when the admin did not choose them: those of these real games (hlstats_Games)
+my %ROUND_GAMES = map { $_ => 1 } qw(cstrike czero css csgo cs2 csp);
+# The real games where a player who joins a side after the start of a round waits for the next one
+my %LATE_SPAWN_NONE = map { $_ => 1 } qw(csgo cs2);
+# Not strict (a server of the setting loose). The real games that are known to say when a round starts: in the
+# others one starts with the first hit or kill, until they say it too. What says that a round is over, and that one
+# starts, in any game (also the parts of a round of Team Fortress 2); a team action that says the team won it.
+# Nothing is counted for $BETWEEN seconds after the end of a round, unless the next one starts first. Where the
+# players come back: what a player does within $POSTHUMOUS seconds of his death is still of the life he lost (a
+# grenade, a rocket), and a death is kept $DEATH_KEPT seconds for the trades and the assists on it.
+my %SAYS_ROUNDS = map { $_ => 1 } qw(cstrike czero css csgo cs2 csp tf);
+my $ROUND_BEGUN = qr/^(?:Mini_)?Round_Start\z/;
+my $ROUND_OVER  = qr/^(?:(?:Mini_)?Round_(?:End|Win|Stalemate)|Game_Over)\z/;
+my $ROUND_WON   = qr/^(?:.*_)?win(?:_team)?\z
+                    |^(?:SFUI_Notice_)?(?:Target_Bombed|Bomb_Defused|All_Hostages_Rescued|Target_Saved|Hostages_Not_Rescued
+                                         |VIP_Escaped|VIP_Assassinated|VIP_Not_Escaped|Terrorists_Escaped|Terrorists_Not_Escaped
+                                         |CTs_PreventEscape|Escaping_Terrorists_Neutralized)\z/xi;
+my $BETWEEN    = 30;
+my $POSTHUMOUS = 2;
+my $DEATH_KEPT = 60;
+my $MOVED      = 2;     # a death this many seconds after a change of side is the one of that change (Team Fortress 2)
+# The common infected of Left 4 Dead, the horde: "infected", with no Steam ID (one player for the daemon). A kill of
+# one is no kill of a round (every life would have one); its killer lives, and a survivor it takes down dies as by
+# anyone.
+my $L4D_HORDE  = qr/" killed "infected<-?\d+><>/;
+# What Left 4 Dead writes of a kill, more than the other games: "(INCAP)" in front when a survivor goes down (the
+# daemon tells it as a kill by who took him down), "(DEATH)" when one dies, and of each player whether he stands:
+#   (DEATH)"name<2><STEAM_1:0:1><Survivor><Coach><ALIVE><80><setpos_exact ...><Area 5>" killed "..." with "pistol"
+#   (INCAP)"name<2><STEAM_1:0:1><Survivor><Coach><INCAP><300><...>" was incapped by "..." with "hunter_claw"
+# $1 which of the two, $2 and $3 that word of the first and of the second player.
+my $L4D_WHO    = qr/"[^"]*?<-?\d+><[^<>"]*><[^<>"]*><[^<>"]*><([A-Za-z_]+)>[^"]*"/;
+my $L4D_LINE   = qr/^\((DEATH|INCAP)\)$L4D_WHO (?:killed|was incapped by) (?:$L4D_WHO)?/;
+my $LATE       = 3;     # seconds a line can be late for the lives the timer counts (see tick())
+# The action of the MVP of a map, and the daily award that counts it: the player who was MVP most often that day
+my $MVP_ACTION = 'kast_mvp';
+my @MVP_ACTION = (name => 'KAST MVP', award => 'KAST MVP', verb => 'MVPs');
+# The daily awards KAST counts from its tables (see add_awards()): the setting of each, its code, its name, and what
+# its count is
+my @DAILY = (
+    [award_assists => 'kast_assists', 'KAST Assists', 'assists'],
+    [award_adr     => 'kast_adr',     'KAST ADR',     'ADR'],
+    [award_percent => 'kast_percent', 'KAST %',       '% KAST'],
+    [award_trades  => 'kast_trades',  'KAST Trades',  'trade kills'],
+);
+# The ribbons of the awards of KAST: won so many times (their pictures are kast/ribbons/<code>_<count>.svg on the
+# website)
+my @RIBBONS = ([5, 'Bronze'], [10, 'Silver'], [25, 'Gold']);
+
+# A player in a log line: name, his number on the server, his Steam ID, his team. Where he was (Counter-Strike 2 and
+# Global Offensive write it), which is not needed.
+my $WHO = qr/"(.*?)<(-?\d+)><([^<>]*)><([^<>]*)>"/;
+my $POS = qr/(?:\s\[-?\d+ -?\d+ -?\d+\])?/;
+my $HIT      = qr/^$WHO$POS attacked $WHO$POS with "[^"]*" \(damage "(\d+)"\)(?: \(damage_armor "-?\d+"\))?(?: \(health "(-?\d+)"\))?/;
+my $KILLED   = qr/^$WHO$POS killed $WHO$POS with "/;
+my $SUICIDE  = qr/^$WHO$POS committed suicide with "/;
+my $JOINED   = qr/^$WHO joined team "([^"]*)"/;
+my $SWITCHED = qr/^"(.*?)<(-?\d+)><([^<>]*)>" switched from team <[^<>]*> to <([^<>]*)>/;
+my $LEFT     = qr/^$WHO disconnected/;
+my $LEADING  = qr/^$WHO/;
+my $ASSISTED = qr/^$WHO (flash-)?assisted killing $WHO/;
+my $BLINDED  = qr/^$WHO blinded for ([\d.]+) by $WHO/;
+my $BOMBED   = qr/^$WHO$POS was killed by the bomb/;
+
+my $on = 0;              # switched on on the website, with its tables
+my %set;                 # the settings
+my %games;               # code of a game => 1: KAST is counted for it
+my %real;                # code of a game => its real game (hlstats_Games.realgame)
+my %skip;                # serverId => 1: a server it is not counted on
+my %loose;               # serverId => 1: a server it is not strict on (the setting loose: see came_back())
+my %awarded;             # code of a game => 1: it has the action and the award of the MVP (see add_awards())
+my %sides;               # code of a game => { name of a team, in small letters => 1 }: the teams a player plays on
+my %srv;                 # "ip:port" => what is known of a server it is counted on (see server_of())
+my $next_refresh = 0;
+my $pruned = '';         # the day the old days were last taken out
+my %said;                # text => when it was last printed
+my @queue;               # the rounds not written yet: [game, map, day, time, players] (see save_round())
+my $queued_at = 0;       # when the first of them was
+# They are written after this many seconds, or this many rounds (a log that is imported: no timer runs), with this
+# many rows a statement at most
+my $QUEUE_SECONDS = 30;
+my $QUEUE_ROUNDS  = 50;
+my $ROWS          = 400;
+my @COUNTS        = qw(kast k a s t kills deaths assists flashes damage logged trades);
+
+HLZ::on(world_action => \&world_action);
+HLZ::on(team_action => \&team_action);
+HLZ::on(line => \&line);
+HLZ::on(kill => \&kill_unread);
+HLZ::on(suicide => \&suicide_unread);
+HLZ::on(player_player_action => \&player_player_action);
+HLZ::on(player_team => \&player_team);
+HLZ::on(player_leave => \&player_leave);
+HLZ::on(map_change => \&map_changed);
+HLZ::on(chat => \&chat);
+HLZ::on(server_up => \&server_up);
+HLZ::on([qw(server_down config_reload)] => \&server_gone);
+HLZ::on(shutdown => sub { flush() });
+HLZ::every($TICK => \&tick);
+refresh();
+
+
+##
+## The settings
+##
+
+#
+# void refresh ()
+#
+# Reads the settings again: whether the plugin is on, its options, the games and servers it counts, the teams of
+# each game. And tells the website how this side is doing (HLZ::problem).
+#
+
+sub refresh
+{
+    my $now = time();
+    $next_refresh = $now + $REFRESH;
+
+    # Off on the website, or not known there: nothing is counted
+    if (!HLZ::enabled()) {
+        HLZ::problem('');
+        return off();
+    }
+    if (!HLZ::has_table('hlstats_Kast_Players') || !HLZ::has_table('hlstats_Kast_Daily') || !HLZ::has_table('hlstats_Kast_Mvps')) {
+        my $problem = "its tables are not in the database: open Admin > Plugins > Manage Plugins on the website";
+        say_once($problem);
+        HLZ::problem($problem);
+        return off();
+    }
+    # (the settings HLZ::plugin() declares are all there, each between what it can be)
+    my $option = HLZ::settings();
+    HLZ::log("on") unless $on;
+    $on  = 1;
+    %set = %$option;
+
+    # The games: the admin's choice (none, when he ticked none), or the round games before he chose
+    (%games, %real) = ();
+    if (my $sth = HLZ::query("SELECT code, realgame FROM hlstats_Games")) {
+        while (my ($code, $real) = $sth->fetchrow_array) {
+            $real{$code} = lc(defined $real && $real ne '' ? $real : $code);
+            $games{$code} = 1 if !defined $option->{games} && ($ROUND_GAMES{ $real{$code} } || $ROUND_GAMES{ lc $code });
+        }
+        $sth->finish;
+    }
+    if (defined $option->{games}) {
+        $games{$_} = 1 foreach grep { /^[A-Za-z0-9_]{1,32}\z/ } split /,/, $option->{games};
+    }
+    %skip = map { $_ => 1 } grep { /^\d{1,10}\z/ } split /,/, (defined $option->{skip} ? $option->{skip} : '');
+    %loose = map { $_ => 1 } grep { /^\d{1,10}\z/ } split /,/, (defined $option->{loose} ? $option->{loose} : '');
+    %sides = ();
+    if (my $sth = HLZ::query("SELECT game, code FROM hlstats_Teams WHERE hidden = '0'")) {
+        while (my ($game, $code) = $sth->fetchrow_array) {
+            $sides{$game}{ lc $code } = 1;
+        }
+        $sth->finish;
+    }
+    # (a server that is not counted any more is let go)
+    foreach my $addr (keys %srv) {
+        my $server = HLZ::server($addr);
+        delete $srv{$addr} unless $server && counted($server);
+    }
+    add_awards();
+    report();
+    return;
+}
+
+#
+# void add_awards ()
+#
+# The awards of KAST, on the award pages of each game KAST is counted on (on a server of it at least) from the start,
+# with no winner yet:
+#   - KAST MVP, the daily award of the MVPs of the maps: the player who was MVP most often that day. The action of the
+#     MVP and its award are added to the game once (HLZ::add_action), as the first MVP of the game would add them,
+#     and they are the admin's then (Plyr Action Awards): he renames them or takes them off, and they are not added
+#     again. Not while there is no MVP (the setting mvp).
+#   - KAST Assists, KAST ADR, KAST % and KAST Trades, the daily awards KAST counts from its tables (HLZ::daily_award):
+#     hlstats-awards.pl gives each to the best of the day, from the queries of award_queries(). Each has its setting:
+#     off, nobody gets it any more (HLZ::daily_award_off). The admin renames them or takes them off (Plugin Awards).
+#   - The ribbons of these awards, for the players who won one 5, 10 or 25 times (HLZ::add_ribbon). The setting
+#     ribbons. The admin renames them or takes them off (Ribbons).
+# A daily award or a ribbon the admin took off is added again when HLstatsZ starts again, while its setting is on.
+#
+
+sub add_awards
+{
+    my %counted;
+    if (my $sth = HLZ::query("SELECT serverId, game FROM hlstats_Servers")) {
+        while (my ($id, $game) = $sth->fetchrow_array) {
+            $counted{$game} = 1 if defined $game && $games{$game} && !$skip{$id};
+        }
+        $sth->finish;
+    }
+    my @games = sort keys %counted;
+
+    if ($set{mvp} && defined &HLZ::add_action) {
+        $awarded{$_} ||= HLZ::add_action($_, $MVP_ACTION, @MVP_ACTION) foreach @games;
+    }
+
+    # (a daemon older than these functions has no daily awards of plugins, and no ribbons of theirs)
+    return unless defined &HLZ::daily_award && defined &HLZ::add_ribbon;
+    my %queries = award_queries();
+    foreach my $award (@DAILY) {
+        my ($setting, $code, $name, $verb) = @$award;
+        if (!$set{$setting}) {
+            HLZ::daily_award_off($code);
+            next;
+        }
+        my ($day, $total) = @{ $queries{$code} };
+        HLZ::daily_award($_, $code, name => $name, verb => $verb, day => $day, total => $total) foreach @games;
+    }
+
+    return unless $set{ribbons};
+    foreach my $award ([mvp => $MVP_ACTION, 'KAST MVP'], @DAILY) {
+        my ($setting, $code, $name) = @$award;
+        next unless $set{$setting};
+        foreach my $game (@games) {
+            HLZ::add_ribbon($game, $code, $_->[0], name => "$_->[1] $name", image => "${code}_$_->[0].svg") foreach @RIBBONS;
+        }
+    }
+    return;
+}
+
+#
+# hash award_queries ()
+#
+# The queries of the daily awards of KAST, for hlstats-awards.pl (HLZ::daily_award): code => [the query of a day, the
+# query since the start]. The players of the game, the best first, and their count: assists (with the flash assists
+# when they are assists), ADR, KAST, trade kills. KAST ADR and KAST % are for a player who played award_rounds rounds
+# that day (rounds whose hits were logged, for the ADR), and since the start for the players on the ladder
+# (min_rounds). Two players with as many assists or trade kills: the one with the better KAST.
+#
+
+sub award_queries
+{
+    my $assists = $set{flash} ? 'assists + flashAssists' : 'assists';
+    my $day     = "FROM hlstats_Kast_Daily WHERE game = :game AND day BETWEEN :first AND :last GROUP BY playerId";
+    my $all     = "FROM hlstats_Kast_Players WHERE game = :game";
+    my ($rounds, $min) = ($set{award_rounds}, $set{min_rounds});
+    return (
+        kast_assists => [
+            "SELECT playerId, SUM($assists) AS n $day ORDER BY n DESC, SUM(kast) / SUM(rounds) DESC LIMIT 10",
+            "SELECT playerId, $assists AS n $all ORDER BY n DESC, kast / rounds DESC LIMIT 10",
+        ],
+        kast_adr => [
+            "SELECT playerId, ROUND(SUM(damage) / SUM(dmgRounds)) AS n $day HAVING SUM(dmgRounds) >= $rounds ORDER BY SUM(damage) / SUM(dmgRounds) DESC, SUM(dmgRounds) DESC LIMIT 10",
+            "SELECT playerId, ROUND(damage / dmgRounds) AS n $all AND dmgRounds >= $min ORDER BY damage / dmgRounds DESC, dmgRounds DESC LIMIT 10",
+        ],
+        kast_percent => [
+            "SELECT playerId, ROUND(100 * SUM(kast) / SUM(rounds)) AS n $day HAVING SUM(rounds) >= $rounds ORDER BY SUM(kast) / SUM(rounds) DESC, SUM(rounds) DESC LIMIT 10",
+            "SELECT playerId, ROUND(100 * kast / rounds) AS n $all AND rounds >= $min ORDER BY kast / rounds DESC, rounds DESC LIMIT 10",
+        ],
+        kast_trades => [
+            "SELECT playerId, SUM(tradeKills) AS n $day ORDER BY n DESC, SUM(kast) / SUM(rounds) DESC LIMIT 10",
+            "SELECT playerId, tradeKills AS n $all ORDER BY n DESC, kast / rounds DESC LIMIT 10",
+        ],
+    );
+}
+
+sub off
+{
+    HLZ::log("off: switched off on the website") if $on;
+    flush() if $on;
+    $on = 0;
+    %srv = ();
+    return;
+}
+
+# A line in the output of the daemon, not at each minute
+sub say_once
+{
+    my ($text) = @_;
+    my $now = time();
+    return if ($said{$text} || 0) > $now - 600;
+    $said{$text} = $now;
+    HLZ::log($text);
+    return;
+}
+
+#
+# void report ()
+#
+# What keeps the plugin from counting all of it, for the admin (Manage Plugins on the website): the servers whose hits
+# are not logged (no assists, no ADR there), those of a game mode where the players come back in a round or of a game
+# that does not say when a round ends (and what counts them: the setting loose), and those it is not strict on where
+# every player is on his own. Short: the website keeps 255 letters of it.
+#
+
+sub report
+{
+    my (@hits, @respawn, @endless, @alone);
+    foreach my $addr (sort keys %srv) {
+        my $s = $srv{$addr};
+        my $server = HLZ::server($addr) or next;
+        my $name = defined $server->{name} && $server->{name} ne '' ? $server->{name} : $addr;
+        push @hits, $name if $s->{no_hits};
+        # (seen while it was strict there: its lives are counted since the admin ticked "Non-strict")
+        push @respawn, $name if $s->{respawn} && !loose_on($server);
+        push @endless, $name if $s->{no_end} && !$s->{respawn} && !loose_on($server);
+        push @alone, $name if loose_on($server) && alone($server);
+    }
+    my @problem;
+    push @problem, 'no hits in the log of ' . join(', ', @hits) . ': set mp_logdetail 3 there for the assists and the ADR' if @hits;
+    push @problem, 'players come back in a round on ' . join(', ', @respawn) . ': its rounds are not counted' if @respawn;
+    push @problem, 'the game does not say when a round ends on ' . join(', ', @endless) . ': nothing is counted there' if @endless;
+    # (what counts them: said once, for both)
+    $problem[-1] .= ' (tick "Non-strict" on such a server in the settings of KAST: each life is counted)' if @respawn || @endless;
+    push @problem, 'every player is on his own on ' . join(', ', @alone) . ' (Game Type deathmatch): KAST is of two teams, nothing is counted there' if @alone;
+    HLZ::problem(join('; ', @problem));
+    return;
+}
+
+# Whether KAST is counted on a server
+sub counted
+{
+    my ($server) = @_;
+    return $on && $server && $games{ defined $server->{game} ? $server->{game} : '' } && !$skip{ $server->{id} || 0 } ? 1 : 0;
+}
+
+# Whether KAST is not strict on a server: the admin said so of it (the setting loose)
+sub loose_on
+{
+    my ($server) = @_;
+    return $server && $loose{ $server->{id} || 0 } ? 1 : 0;
+}
+
+# Not strict: whether every player is on his own on a server, whatever his team (its game type is deathmatch: a kill
+# of a team mate is a kill there). KAST is of two teams: no round starts on such a server, and nothing is counted.
+sub alone
+{
+    my ($server) = @_;
+    return $server && ($server->{game_type} || 0) == 1 ? 1 : 0;
+}
+
+# Whether a team of a game is one a player plays on (not the spectators, not "Unassigned")
+sub is_side
+{
+    my ($game, $team) = @_;
+    return 0 unless defined $team && length $team;
+    return $sides{$game}{ lc $team } ? 1 : 0 if $sides{ defined $game ? $game : '' };
+    return $team =~ /^(?:spectator|spectators|unassigned)\z/i ? 0 : 1;
+}
+
+#
+# hashref server_of (hashref event)
+#
+# What is known of the server of an event, when KAST is counted on it:
+#   map       what was counted on the map that is played (see new_map())
+#   round     the round being played, undef between two rounds (see round_start())
+#   teams     key of a player => [team, name, bot]: the team the lines of the game last gave him on this map
+#   assisted  1 once the game wrote "assisted killing" (Counter-Strike 2 and Global Offensive): the assists are its own
+#   flashed   1 once it wrote "flash-assisted killing": the flash assists too
+#   no_hits   no hit was logged in a round with kills, logdetail: the value of mp_logdetail it gave, respawn: a player
+#             came back in a round there, no_end: its rounds start and do not end (unended: how many in a row)
+#   rounds    not strict: 1 once its game said that a round starts (none starts by itself then); between: nothing is
+#             counted until then, a round is over; warmup: nor in the warm-up; at: when its last line was read [its
+#             time, the clock]; read: 1 while the kill or the suicide of the line being handled was read here;
+#             said: what a line of Left 4 Dead says more of its kill, [DEATH or INCAP, whether its killer stands];
+#             horde: 1 when it is the kill of a common infected
+#
+
+sub server_of
+{
+    my ($e) = @_;
+    my $addr = defined $e->{addr} ? $e->{addr} : '';
+    return $srv{$addr} if $srv{$addr};
+    return undef unless counted($e->{server});
+    my $game = defined $e->{server}{game} ? $e->{server}{game} : '';
+    return $srv{$addr} = {
+        addr => $addr, map => new_map($e->{server}, $e->{time}), round => undef, teams => {}, assisted => 0, flashed => 0, no_hits => 0, respawn => 0,
+        no_end => 0, unended => 0, rounds => $SAYS_ROUNDS{ $real{$game} || lc $game } ? 1 : 0, between => 0, warmup => 0, at => undef, read => 0,
+    };
+}
+
+sub new_map
+{
+    my ($server, $now) = @_;
+    # (lives: 1 once a player came back in a round of it: its rounds are told as lives)
+    return { name => defined $server->{map} ? $server->{map} : '', start => $now || time(), who => {}, hits => 0, rounds => 0, done => 0, lives => 0 };
+}
+
+
+##
+## The players of a round
+##
+
+#
+# string key_of_id (string steamid, string name)
+# string key_of (object player)
+#
+# Who a player is in a round: his Steam ID as the daemon keeps it ("1:234", from "STEAM_0:1:234" or "[U:1:469]"), or
+# his name for a player without one (a bot, a LAN game). The same from a player object and from a log line.
+#
+
+sub key_of_id
+{
+    my ($id, $name) = @_;
+    $id = '' unless defined $id;
+    $id =~ s!^\[U:1:(\d+)\]\z!($1 % 2) . ':' . int($1 / 2)!e;
+    $id =~ s/^STEAM_\d+://;
+    return $id if $id =~ /^[01]:\d+\z/;
+    return 'name:' . (defined $name ? $name : '');
+}
+
+sub key_of
+{
+    my ($player) = @_;
+    return key_of_id(defined $player->{plain_uniqueid} && $player->{plain_uniqueid} ne '' ? $player->{plain_uniqueid} : $player->{uniqueid}, $player->{name});
+}
+
+#
+# hashref round_start (hashref server state, object server, int now)
+#
+# A round starts: every player on a side is in it, alive. What a round keeps:
+#   start     when it started
+#   who       key => a player of the round (see part())
+#   dmg       key of a victim => key of who hit him => damage (to his health), for the assists
+#   hp        key => the health he has left, as the last hit said
+#   blind     key of a victim => key of who flashed him => until when he is blind
+#   deaths    the deaths of the round: victim, killer (keys), team (the victim's), time, traded, helpers (keys of
+#             who has an assist on it)
+#   hits      hits logged in it
+#   void      why it is not counted, when it is not
+#   loose     not strict (a server of the setting loose, when it started): the players can come back in it. Then also:
+#   dead      the lives that ended in it and are not counted yet, in their order; sides: the sides that played it
+#   respawned 1 once a player came back in it: from then on each life is counted on its own (see came_back())
+#
+
+sub round_start
+{
+    my ($s, $server, $now) = @_;
+    my $r = $s->{round} = { start => $now, who => {}, dmg => {}, hp => {}, blind => {}, deaths => [], hits => 0, kills => 0, void => '',
+        loose => loose_on($server), dead => [], sides => {}, respawned => 0 };
+    # Who is on a side: as the lines of the game said it last (its own team lines, which the daemon does not all read),
+    # else as the daemon knows it
+    my %on = map { $_ => [ @{ $s->{teams}{$_} } ] } keys %{ $s->{teams} };
+    foreach my $player (HLZ::players($server)) {
+        $on{ key_of($player) } ||= [ $player->{team}, $player->{name}, $player->{is_bot} ];
+    }
+    foreach my $key (keys %on) {
+        my ($team, $name, $bot) = @{ $on{$key} };
+        next unless is_side($server->{game}, $team);
+        $r->{who}{$key} = part($key, $team, $name, $bot);
+        $r->{sides}{ lc $team } = 1;
+    }
+    return $r;
+}
+
+#
+# hashref round_of (hashref server state, hashref event[, string team])
+#
+# The round that is played on the server of an event, undef between two rounds. Not strict: in a game that never says
+# that a round starts (a deathmatch), one starts with what happens, a hit or a kill (of a player of that team: not of
+# one on no side, in a deathmatch without teams).
+#
+
+sub round_of
+{
+    my ($s, $e, $team) = @_;
+    return $s->{round} if $s->{round} || $s->{rounds} || !loose_on($e->{server});
+    return undef if $s->{warmup} || $s->{between} > $e->{time} || alone($e->{server}) || (defined $team && !is_side($e->{server}{game}, $team));
+    # (nor while the daemon counts nothing there: too few players, its bonus round)
+    return undef if not_counted($e->{server});
+    return round_start($s, $e->{server}, $e->{time});
+}
+
+#
+# void came_back (hashref round, string key)
+#
+# Not strict: a player who was dead in the round is alive again. The game says he spawned, he is hit, or he dies a
+# second time; or, once a player came back in that round, he hits or kills later than a grenade of his would. From
+# then on the round is one where the players come back, and each life is a round of its own:
+#   - the life he lost is counted when its trade can come no more (lives_due()), with what he did in it: a kill, an
+#     assist, traded. What was done to him in it is forgotten: his health, who hit him, who blinded him;
+#   - his next life starts with the line that is read (in_round()), and a life still lived when the round ends, or the
+#     map, was survived.
+# Until a player comes back, the round is as any other: counted when it ends, each player his one life (round_end()).
+# So nothing changes where nobody comes back.
+# spawned: the game says he spawned. Then he also comes back who was not dead, but out of the round: he changed side.
+#
+
+sub came_back
+{
+    my ($r, $key, $spawned) = @_;
+    my $p = $r->{who}{$key} or return;
+    return unless $r->{loose};
+    # (dead, or the game says he spawned and the round was not his any more: he had changed side in it)
+    return unless $p->{gone} ? $spawned : !$p->{alive};
+    if (!$r->{respawned}) {
+        # (those the round was over for, on another side or gone, can have a life in it too)
+        $r->{respawned} = 1;
+        delete $r->{who}{$_} foreach grep { $r->{who}{$_}{gone} } keys %{ $r->{who} };
+    }
+    delete $r->{who}{$key};
+    delete $r->{$_}{$key} foreach qw(dmg hp blind);
+    return;
+}
+
+# A player in a line, on that team now
+sub seen
+{
+    my ($s, $key, $team, $name, $bot) = @_;
+    $s->{teams}{$key} = [ $team, $name, $bot ? 1 : 0 ] if defined $team && $team ne '';
+    return;
+}
+
+#
+# void team_change (hashref server state, string key, string team, string name, bool bot, int time, string game)
+#
+# A player goes to another team. The round he plays is not his any more; one who takes a side at the start of a round
+# still plays it (he spawns).
+#
+
+sub team_change
+{
+    my ($s, $key, $team, $name, $bot, $now, $game) = @_;
+    $team = '' unless defined $team;
+    $s->{teams}{$key} = [ $team, $name, $bot ? 1 : 0 ];
+    my $r = $s->{round};
+    return unless $on && $r;
+    my $p = $r->{who}{$key};
+    # (not strict: where he was, for a death the game writes after his new team, see moved())
+    $r->{moved}{$key} = [ $now, $p ] if $p && $r->{loose} && !$p->{gone} && lc $p->{team} ne lc $team;
+    if ($p && $r->{respawned}) {
+        # (where the players come back: the life he lived is not counted, and his next one is on his new side)
+        delete $r->{who}{$key} if lc $p->{team} ne lc $team;
+    } elsif ($p) {
+        $p->{gone} = 1 if lc $p->{team} ne lc $team;
+    } elsif (is_side($game, $team) && $now - $r->{start} <= $JOIN_GRACE) {
+        $r->{who}{$key} = part($key, $team, $name, $bot);
+        $r->{who}{$key}{late} = 1;
+        $r->{sides}{ lc $team } = 1;
+    }
+    return;
+}
+
+# A player left: he does not finish the round
+sub left
+{
+    my ($s, $key) = @_;
+    delete $s->{teams}{$key};
+    my $r = $s->{round} or return;
+    my $p = $r->{who}{$key} or return;
+    if ($r->{respawned}) {
+        # (where the players come back: he can be back in the same round, with a new life)
+        delete $r->{who}{$key};
+    } else {
+        $p->{gone} = 1;
+    }
+    return;
+}
+
+# A player of a round: alive, nothing done yet
+sub part
+{
+    my ($key, $team, $name, $bot) = @_;
+    return {
+        key => $key, team => $team, name => $name, bot => $bot ? 1 : 0, alive => 1, deaths => 0, gone => 0, bot_death => 0,
+        kills => 0, assists => 0, flashes => 0, damage => 0, traded => 0, trades => 0,
+    };
+}
+
+#
+# hashref in_round (hashref round, string key, string team, string name, bool bot)
+#
+# The player of the round who is in a line: the one there is, or one who came in late and plays it (he hits, kills
+# or dies in it). undef for one on another side than the one he started the round on: it is not his round any more.
+# Where the players come back (not strict, see came_back()): a dead player who does something at the time now, later
+# than a grenade of his would, lives again, and one who changed side lives on his new one.
+#
+
+sub in_round
+{
+    my ($r, $key, $team, $name, $bot, $now) = @_;
+    my $p = $r->{who}{$key};
+    if ($p && $r->{respawned}) {
+        if (!$p->{gone} && lc $p->{team} ne lc(defined $team ? $team : '')) {
+            delete $r->{who}{$key};
+            undef $p;
+        } elsif (!$p->{alive} && !$p->{gone} && defined $now && $now - ($p->{died} || 0) > $POSTHUMOUS) {
+            came_back($r, $key);
+            undef $p;
+        }
+    }
+    if ($p) {
+        return undef if $p->{gone};
+        if (lc $p->{team} ne lc(defined $team ? $team : '')) {
+            $p->{gone} = 1;
+            return undef;
+        }
+        $p->{active} = 1;
+        return $p;
+    }
+    $p = $r->{who}{$key} = part($key, $team, $name, $bot);
+    $p->{active} = 1;
+    $r->{sides}{ lc $team } = 1 if defined $team && length $team;
+    return $p;
+}
+
+#
+# hashref moved (hashref round, string key, int now)
+#
+# Not strict: the life a player lived when he changed side a moment ago, undef when he did not. Team Fortress 2 writes
+# the new team of a player before his death: when it moves him as he is killed (he died on his old team, by an enemy),
+# and when he changes team himself (his suicide is no death of a round).
+#
+
+sub moved
+{
+    my ($r, $key, $now) = @_;
+    my $m = delete $r->{moved}{$key} or return undef;
+    return $now - $m->[0] <= $MOVED ? $m->[1] : undef;
+}
+
+# The player an assist is for: the one of the round. He can be dead; where the players come back and he has not, it
+# is of the life he lost. (An assist makes nobody alive.)
+sub credited
+{
+    my ($r, $key) = @_;
+    my $p = $r->{who}{$key};
+    return $p if !$r->{respawned} || ($p && !$p->{done});
+    my ($last) = grep { $_->{key} eq $key && !$_->{done} } reverse @{ $r->{dead} };
+    return $last;
+}
+
+# The round being played on the server of an event, when there is one
+sub playing
+{
+    my ($e) = @_;
+    return () unless $on;
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return ();
+    return () unless $s->{round} && !$s->{round}{void};
+    return ($s, $s->{round});
+}
+
+# A bot is no opponent on a server where HLstatsZ ignores the bots (IgnoreBots 1)
+sub bots_ignored
+{
+    my ($server) = @_;
+    return $server && ($server->{ignore_bots} || 0) == 1 ? 1 : 0;
+}
+
+# A Steam ID of a bot, as a log line writes it
+sub is_bot_id
+{
+    my ($id) = @_;
+    return defined $id && $id =~ /^BOT/i ? 1 : 0;
+}
+
+
+##
+## What happens in a round
+##
+
+# The hook world_action: a round starts or ends; a match starts or is restarted (what was played before it is not a
+# round of it)
+sub world_action
+{
+    my ($e) = @_;
+    return unless $on && defined $e->{action};
+    my $s = server_of($e) or return;
+    my $action = $e->{action};
+    # (a round that is played goes on the way it started, strict or not)
+    return loose_action($s, $e, $action) if $s->{round} ? $s->{round}{loose} : loose_on($e->{server});
+    if ($action eq 'Round_Start') {
+        # (a round nothing happened in yet is the same one, said twice: Counter-Strike 2 says it when the freeze time is
+        # over, and the HLstatsZ game plugin when it starts. Its players are looked at again.)
+        my $r = $s->{round};
+        if ($r && ($r->{hits} || $r->{kills} || @{ $r->{deaths} })) {
+            void($s, 'a round started before the last one ended');
+            # (again and again: a game that does not say "Round_End", Team Fortress 2. The admin is told.)
+            if (++$s->{unended} >= 3 && !$s->{no_end}) {
+                $s->{no_end} = 1;
+                report();
+            }
+        }
+        round_start($s, $e->{server}, $e->{time});
+    } elsif ($action eq 'Round_End') {
+        round_end($s, $e);
+    } elsif ($action =~ /^(?:Game_Commencing|Match_Start|Restart_Round_)/) {
+        # (the game starts again: the map is counted from here, and an open round is not one)
+        void($s, $action) if $s->{round};
+        $s->{map} = new_map($e->{server}, $e->{time});
+    }
+    return;
+}
+
+#
+# void loose_action (hashref server state, hashref event, string action)
+#
+# The hook world_action on a server where it is not strict: a round starts and ends as any game says it, not
+# only "Round_Start" and "Round_End" ($ROUND_BEGUN, $ROUND_OVER). A round that starts while one is played: that one did
+# not end.
+#
+
+sub loose_action
+{
+    my ($s, $e, $action) = @_;
+    if ($action =~ $ROUND_BEGUN) {
+        $s->{rounds}  = 1;
+        $s->{between} = 0;
+        return if $s->{warmup} || alone($e->{server});
+        round_over($s, $e, $s->{round}{won} ? 1 : 0) if $s->{round};
+        round_start($s, $e->{server}, $e->{time});
+    } elsif ($action =~ $ROUND_OVER) {
+        round_over($s, $e, 1) if $s->{round};
+        $s->{between} = $e->{time} + $BETWEEN;
+    } elsif ($action =~ /^(?:Game_Commencing|Match_Start|Restart_Round_)/) {
+        # (the game starts again: the map is counted from here, and an open round is not one)
+        void($s, $action) if $s->{round};
+        @$s{qw(between warmup)} = (0, 0);
+        $s->{map} = new_map($e->{server}, $e->{time});
+    } elsif ($action eq 'Warmup_Start') {
+        # (Counter-Strike 2 and Global Offensive: the players come back in the warm-up, and it is no round)
+        void($s, 'the warm-up') if $s->{round};
+        $s->{warmup} = 1;
+    } elsif ($action eq 'Warmup_End') {
+        $s->{warmup} = 0;
+    }
+    return;
+}
+
+# The hook team_action, not strict: a team won the round. In a game that says it that way and no "Round_End" after it,
+# the round was over then: seen when the next one starts.
+sub team_action
+{
+    my ($e) = @_;
+    return unless $on && defined $e->{action} && $e->{action} =~ $ROUND_WON;
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    my $r = $s->{round} or return;
+    $r->{won} = 1 if $r->{loose};
+    return;
+}
+
+#
+# void round_over (hashref server state, hashref event, bool ended)
+#
+# Not strict: the round that is played is over. ended: the game said so; else the next one starts, and this one did
+# not end. A round nobody came back in is counted as any other (round_end()), or not at all when it did not end and
+# something happened in it; one where the players come back: lives_end().
+#
+
+sub round_over
+{
+    my ($s, $e, $ended) = @_;
+    my $r = $s->{round} or return;
+    return lives_end($s, $e, $ended) if $r->{respawned};
+    return round_end($s, $e) if $ended;
+    void($s, 'a round started before the last one ended') if $r->{hits} || $r->{kills} || @{ $r->{deaths} };
+    return;
+}
+
+# A round is not counted: why, in the output of the daemon
+sub void
+{
+    my ($s, $why) = @_;
+    my $r = delete $s->{round} or return;
+    HLZ::log("a round on $s->{addr} is not counted: $why", 3);
+    return;
+}
+
+#
+# void killed (hashref server state, hashref event, string line)
+#
+# "killer" killed "victim" with "weapon": the victim is dead; the killer has a kill; the victim's team mates who were
+# killed by him in the last seconds were traded; who hit the victim (or flashed him) has an assist. Read from the line
+# itself, as the game wrote it: also when HLstatsZ does not count it (a bot where bots are ignored).
+#
+# void kill_of (hashref server state, hashref event, arrayref killer, arrayref victim)
+#
+# The same from who they are, [key, team, name, bot]: read from the line, or (not strict, a line that is not read
+# here: Left 4 Dead writes more of a player) as the daemon read it, kill_unread().
+#
+
+sub killed
+{
+    my ($s, $e, $line) = @_;
+    my ($kn, undef, $kid, $kt, $vn, undef, $vid, $vt) = $line =~ $KILLED or return;
+    $s->{read} = 1;
+    # (Team Fortress 2, the Dead Ringer: the victim is not dead)
+    return if index($line, '(customkill "feign_death")') > 0;
+    return kill_of($s, $e, [ key_of_id($kid, $kn), $kt, $kn, is_bot_id($kid) ], [ key_of_id($vid, $vn), $vt, $vn, is_bot_id($vid) ]);
+}
+
+sub kill_of
+{
+    my ($s, $e, $killer, $victim) = @_;
+    my ($kkey, $kt, $kn, $kbot) = @$killer;
+    my ($vkey, $vt, $vn, $vbot) = @$victim;
+    my $r = round_of($s, $e, $vt);
+    my $server = $e->{server};
+    return unless $r && $server;
+    my $game = $server->{game};
+    my $now  = $e->{time};
+    seen($s, $kkey, $kt, $kn, $kbot);
+    seen($s, $vkey, $vt, $vn, $vbot);
+    return unless is_side($game, $vt);
+
+    # (not strict: a player the game moved to the team of his killer as he died was killed on his old one)
+    if ($r->{loose} && $r->{moved}{$vkey}) {
+        my $was = moved($r, $vkey, $now);
+        if ($was && $was->{alive} && lc $vt eq lc $kt && lc $was->{team} ne lc $kt) {
+            $was->{gone} = 0;
+            $r->{who}{$vkey} = $was;
+            $vt = $was->{team};
+        }
+    }
+    # (... a dead player who is killed had come back, and the lives that are over are counted)
+    came_back($r, $vkey);
+    lives_due($s, $server, $now);
+    my $v = in_round($r, $vkey, $vt, $vn, $vbot) or return;
+    died($s, $r, $v, $now, $server) or return;
+    # Where the players come back, a kill the daemon itself does not count (see not_counted()) is nobody's: the life
+    # that ended is no round, nothing is traded by it or on it, and nobody assisted. Its killer lives.
+    if ($r->{respawned} && $v->{off}) {
+        push @{ $r->{deaths} }, { victim => $v->{key}, killer => '', team => $v->{team}, time => $now, traded => 1, helpers => {}, life => $v };
+        in_round($r, $kkey, $kt, $kn, $kbot, $now) if is_side($game, $kt);
+        return;
+    }
+    return unless is_side($game, $kt);
+    my $k = in_round($r, $kkey, $kt, $kn, $kbot, $now) or return;
+    return if $k == $v || lc $k->{team} eq lc $v->{team};    # (a team kill: nothing for anyone)
+
+    # A bot is no opponent there: a kill of a bot gives nothing, and a round lost to a bot is not counted
+    if (bots_ignored($server) && ($k->{bot} || $v->{bot})) {
+        $v->{bot_death} = 1 if $k->{bot} && !$v->{bot};
+        return;
+    }
+    $r->{kills}++;
+    $k->{kills}++;
+
+    # Trades: the victim had killed team mates of the killer a moment ago
+    my $traded = 0;
+    foreach my $d (@{ $r->{deaths} }) {
+        next if $d->{traded} || $d->{killer} ne $v->{key} || lc $d->{team} ne lc $k->{team} || $now - $d->{time} > $set{trade};
+        $d->{traded} = 1;
+        # (the life he lost: where the players come back he can have a new one)
+        my $dead = $d->{life} || $r->{who}{ $d->{victim} };
+        $dead->{traded} = 1 if $dead;
+        $traded = 1;
+    }
+    $k->{trades}++ if $traded;
+
+    # The death, and the assists on it: who did enough damage to the victim, who flashed him (unless the game says
+    # who itself)
+    my $death = { victim => $v->{key}, killer => $k->{key}, team => $v->{team}, time => $now, traded => 0, helpers => {}, life => $v, by => $k };
+    # (where the players come back a round can be a whole map: the old deaths are let go)
+    @{ $r->{deaths} } = grep { $now - $_->{time} <= $DEATH_KEPT } @{ $r->{deaths} } if $r->{respawned} && @{ $r->{deaths} } >= 64;
+    push @{ $r->{deaths} }, $death;
+    if (!$s->{assisted}) {
+        my $hit = $r->{dmg}{ $v->{key} } || {};
+        foreach my $key (sort { $hit->{$b} <=> $hit->{$a} } keys %$hit) {
+            next if $key eq $k->{key} || $hit->{$key} < $set{assist};
+            assist($r, $death, $key, $k->{team}, 0, $server);
+        }
+    }
+    if ($set{flash} && !$s->{flashed}) {
+        my $blind = $r->{blind}{ $v->{key} } || {};
+        foreach my $key (sort keys %$blind) {
+            next if $key eq $k->{key} || $blind->{$key} < $now;
+            assist($r, $death, $key, $k->{team}, 1, $server);
+        }
+    }
+    return;
+}
+
+#
+# bool died (hashref server state, hashref round, hashref player[, int now, object server])
+#
+# A player of the round died: he did not survive it. A player who dies a second time came back: once in a round (a
+# plugin or an admin revived him) that round is not his; twice, it is a game mode where the players come back (a
+# deathmatch), and the round is not counted at all. False then.
+#
+
+sub died
+{
+    my ($s, $r, $p, $now, $server) = @_;
+    $p->{alive} = 0;
+    if ($r->{loose}) {
+        # Not strict: a life is over, at that time, once; off: the daemon counts nothing there now, not_counted() (a
+        # life is counted by what it was then, where the players come back). One who dies again came back first:
+        # came_back().
+        return 0 if $p->{deaths};
+        $p->{deaths}++;
+        $p->{died} = $now;
+        $p->{off}  = $server && not_counted($server) ? 1 : 0;
+        push @{ $r->{dead} }, $p;
+        return 1;
+    }
+    return 1 if ++$p->{deaths} < 2;
+    if (!$r->{revived}++) {
+        $p->{gone} = 1;
+        return 0;
+    }
+    unless ($s->{respawn}) {
+        $s->{respawn} = 1;
+        report();
+    }
+    void($s, "players came back in it: a game mode where they do");
+    return 0;
+}
+
+#
+# void assist (hashref round, hashref death, string key, string team, bool flash, object server)
+#
+# An assist on a death, for the player of that key: once a death, and for one of the killer's team.
+#
+
+sub assist
+{
+    my ($r, $death, $key, $team, $flash, $server) = @_;
+    my $p = credited($r, $key) or return;
+    return if $p->{gone} || $death->{helpers}{$key} || lc $p->{team} ne lc $team;
+    return if $p->{bot} && bots_ignored($server);
+    $death->{helpers}{$key} = 1;
+    $flash ? $p->{flashes}++ : $p->{assists}++;
+    return;
+}
+
+# "player" committed suicide with "world", or (Counter-Strike 2) was killed by the bomb: he did not survive the round
+sub suicide
+{
+    my ($s, $e, $line, $pattern) = @_;
+    my ($name, undef, $id, $team) = $line =~ $pattern or return;
+    $s->{read} = 1;
+    return suicide_of($s, $e, key_of_id($id, $name), $team, $name, is_bot_id($id));
+}
+
+sub suicide_of
+{
+    my ($s, $e, $key, $team, $name, $bot) = @_;
+    my $r = round_of($s, $e, $team);
+    return unless $r && $e->{server};
+    return unless is_side($e->{server}{game}, $team);
+    # (not strict: the suicide of a player who changes side is no death of a round)
+    return if $r->{loose} && $r->{moved}{$key} && moved($r, $key, $e->{time});
+    came_back($r, $key);
+    my $p = in_round($r, $key, $team, $name, $bot) or return;
+    died($s, $r, $p, $e->{time}, $e->{server});
+    return;
+}
+
+#
+# The hooks kill and suicide, not strict: a kill or a suicide of a line that was not read here, as the daemon read it.
+# Left 4 Dead writes more of a player than his name, number, Steam ID and team, and the daemon tells a survivor who
+# goes down as a kill by who took him down: his life ends there. Those who died are the daemon's players then: every
+# Hunter is the same one.
+#
+
+sub kill_unread
+{
+    my ($e) = @_;
+    return unless $on && loose_on($e->{server});
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    return if $s->{read};
+    my ($killer, $victim) = ($e->{killer}, $e->{victim});
+    return unless $killer && $victim;
+    return if ref $e->{properties} eq 'HASH' && ($e->{properties}{customkill} || '') eq 'feign_death';
+    my ($k, $v) = map { [ key_of($_), defined $_->{team} ? $_->{team} : '', $_->{name}, $_->{is_bot} ? 1 : 0 ] } $killer, $victim;
+
+    # Left 4 Dead says more of this kill ($L4D_LINE, kept by line()). A survivor who went down ("(INCAP)": his life
+    # ended there) is down until he is back:
+    #   - he is back when a line says that he stands, not for what he shoots from the ground;
+    #   - when he dies where he is down, he died once.
+    my ($what, $stands) = @{ $s->{said} || [] };
+    $what = '' unless defined $what;
+    if (my $r = $s->{round}) {
+        my $was = $r->{who}{ $k->[0] };
+        came_back($r, $k->[0]) if $stands && $was && !$was->{alive};
+        my $p = $r->{who}{ $v->[0] };
+        return if $what eq 'DEATH' && $p && $p->{down} && !$p->{alive};
+    }
+    # (a common infected is nobody, see $L4D_HORDE)
+    return acted($s, $e, $killer) if $s->{horde};
+    kill_of($s, $e, $k, $v);
+    if ($what eq 'INCAP' && $s->{round}) {
+        my $p = $s->{round}{who}{ $v->[0] };
+        $p->{down} = 1 if $p && !$p->{alive};
+    }
+    return;
+}
+
+#
+# void acted (hashref server state, hashref event, object player)
+#
+# Not strict: a player did something that is no kill of a round. He plays the round that is played (one starts with
+# it, in a game that never says so), and where the players come back he lives again when he was dead.
+#
+
+sub acted
+{
+    my ($s, $e, $player) = @_;
+    my $team = defined $player->{team} ? $player->{team} : '';
+    my $r = round_of($s, $e, $team);
+    return unless $r && !$r->{void} && $e->{server} && is_side($e->{server}{game}, $team);
+    my $key = key_of($player);
+    seen($s, $key, $team, $player->{name}, $player->{is_bot} ? 1 : 0);
+    lives_due($s, $e->{server}, $e->{time});
+    # (Left 4 Dead: one who is down shoots from the ground. He is back when a line says he stands: kill_unread().)
+    my $p = $r->{who}{$key};
+    return if $p && $p->{down} && !$p->{alive};
+    in_round($r, $key, $team, $player->{name}, $player->{is_bot} ? 1 : 0, $e->{time});
+    return;
+}
+
+sub suicide_unread
+{
+    my ($e) = @_;
+    return unless $on && loose_on($e->{server});
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    return if $s->{read};
+    my $player = $e->{player} or return;
+    suicide_of($s, $e, key_of($player), defined $player->{team} ? $player->{team} : '', $player->{name}, $player->{is_bot} ? 1 : 0);
+    return;
+}
+
+#
+# The hook line: what a round is made of, as the game server wrote it. A hit (mp_logdetail), a kill, a suicide, an
+# assist written by the game (Counter-Strike 2 and Global Offensive), a player blinded by a flashbang, killed by the
+# bomb (Counter-Strike 2), and the end of a match (Counter-Strike 2 and Global Offensive). The rest is let alone
+# quickly: this is called for every line.
+#
+
+sub line
+{
+    my ($e) = @_;
+    return unless $on;
+    # (not strict: a game that says nothing of its rounds and its maps, a deathmatch, is counted from its first line
+    # after the start of the daemon, not from its next map)
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } || (loose_on($e->{server}) && server_of($e)) or return;
+    my $line = $e->{line};
+    return unless defined $line;
+    # (not strict: when this server was last heard, and nothing of this line is read yet)
+    if (loose_on($e->{server})) {
+        $s->{at}   = [ $e->{time}, time() ];
+        $s->{read} = 0;
+        $s->{said} = undef;
+        if (substr($line, 0, 1) eq '(' && $line =~ $L4D_LINE) {
+            # (who killed: the first player of a death, the second one of "was incapped by")
+            my $state = $1 eq 'INCAP' ? $3 : $2;
+            $s->{said} = [ $1, defined $state && uc $state eq 'ALIVE' ? 1 : 0 ];
+        }
+        $s->{horde} = index($line, ' killed "infected<') > 0 && $line =~ $L4D_HORDE ? 1 : 0;
+    }
+    if (substr($line, 0, 1) ne '"') {
+        # (the map ends now: its MVP is told while the players look at the scores)
+        if (index($line, 'Game Over:') == 0) {
+            # (where the players come back, the round that is played ends with the map)
+            if ($s->{round} && $s->{round}{respawned} && $e->{server}) {
+                lives_end($s, $e, 1);
+                $s->{between} = $e->{time} + $BETWEEN;
+            }
+            finish_map($s, $e->{server}, $e->{time}, 1);
+        }
+        return;
+    }
+    if (index($line, ' attacked "') > 0) {
+        hit($s, $e, $line);
+    } elsif (index($line, ' killed "') > 0) {
+        killed($s, $e, $line);
+    } elsif (index($line, ' committed suicide with "') > 0) {
+        suicide($s, $e, $line, $SUICIDE);
+    } elsif (index($line, 'assisted killing "') > 0) {
+        game_assist($s, $e, $line);
+    } elsif (index($line, '" blinded for ') > 0) {
+        blinded($s, $e, $line);
+    } elsif (index($line, ' was killed by the bomb') > 0) {
+        suicide($s, $e, $line, $BOMBED);
+    } elsif (index($line, '" joined team "') > 0) {
+        my ($name, undef, $id, undef, $team) = $line =~ $JOINED or return;
+        team_change($s, key_of_id($id, $name), $team, $name, is_bot_id($id), $e->{time}, $e->{server} ? $e->{server}{game} : '');
+    } elsif (index($line, '" switched from team <') > 0) {
+        # (Counter-Strike 2: the daemon does not read it)
+        my ($name, undef, $id, $team) = $line =~ $SWITCHED or return;
+        team_change($s, key_of_id($id, $name), $team, $name, is_bot_id($id), $e->{time}, $e->{server} ? $e->{server}{game} : '');
+    } elsif (index($line, '" disconnected') > 0) {
+        my ($name, undef, $id) = $line =~ $LEFT or return;
+        left($s, key_of_id($id, $name));
+    } elsif (my ($name, undef, $id, $team) = $line =~ $LEADING) {
+        # (any other line of a player says which team he is on: what he bought, said, picked up... And one who joined
+        # late and bought or picked up something is in the round: he spawned)
+        my $key = key_of_id($id, $name);
+        seen($s, $key, $team, $name, is_bot_id($id));
+        my $r = $s->{round};
+        # (not strict, Team Fortress 2: "player" spawned as "Soldier". He lives, again when he was dead.)
+        if ($r && $r->{loose} && !$r->{void} && index($line, '" spawned as "') > 0 && $e->{server} && is_side($e->{server}{game}, $team)) {
+            came_back($r, $key, 1);
+            in_round($r, $key, $team, $name, is_bot_id($id));
+        }
+        my $p = $r ? $r->{who}{$key} : undef;
+        $p->{active} = 1 if $p && $p->{late} && lc $p->{team} eq lc $team && $line !~ /^"[^"]*" say(?:_team)? "/;
+    }
+    return;
+}
+
+#
+# void hit (hashref server state, hashref event, string line)
+#
+# "attacker" attacked "victim" with "weapon" (damage "27") (damage_armor "3") (health "73") (armor "97"): what the hit
+# took off the victim's health. Counter-Strike 1.6 writes all of the damage and what is left (under 0 for a hit that
+# killed), Counter-Strike 2 what is left but not under 0: the damage counted is never more than the health he had.
+# Damage to a team mate is not counted.
+#
+
+sub hit
+{
+    my ($s, $e, $line) = @_;
+    $s->{map}{hits}++;
+    if ($s->{no_hits}) {
+        $s->{no_hits} = 0;
+        report();
+    }
+    my $r = round_of($s, $e);
+    return unless $r && !$r->{void} && $e->{server};
+    my ($an, undef, $aid, $at, $vn, undef, $vid, $vt, $damage, $health) = $line =~ $HIT or return;
+    $r->{hits}++;
+    my $game = $e->{server}{game};
+    my ($abot, $vbot) = (is_bot_id($aid), is_bot_id($vid));
+    seen($s, key_of_id($aid, $an), $at, $an, $abot);
+    seen($s, key_of_id($vid, $vn), $vt, $vn, $vbot);
+    return if lc $at eq lc $vt || !is_side($game, $at) || !is_side($game, $vt);
+    return if ($abot || $vbot) && bots_ignored($e->{server});
+    my $vkey = key_of_id($vid, $vn);
+    # (not strict: a dead player who is hit had come back, with all his health)
+    came_back($r, $vkey);
+    my $had  = defined $r->{hp}{$vkey} ? $r->{hp}{$vkey} : 100;
+    my $took = $damage;
+    if (defined $health) {
+        $took = $damage + $health if $health < 0;              # (Counter-Strike 1.6: the hit that killed)
+        $took = $had if $health <= 0 && $took > $had;            # (never more than he had)
+        $r->{hp}{$vkey} = $health > 0 ? $health : 0;
+    } else {
+        $took = $had if $took > $had;
+        $r->{hp}{$vkey} = $had - $took;
+    }
+    $took = 0 if $took < 0;
+    my $a = in_round($r, key_of_id($aid, $an), $at, $an, $abot, $e->{time}) or return;
+    in_round($r, $vkey, $vt, $vn, $vbot) or return;
+    # (where the players come back: not the damage done while the daemon counts nothing, see not_counted())
+    return if $r->{respawned} && not_counted($e->{server});
+    $a->{damage} += $took;
+    $r->{dmg}{$vkey}{ $a->{key} } += $took;
+    return;
+}
+
+#
+# void game_assist (hashref server state, hashref event, string line)
+#
+# "assister" assisted killing "victim", or flash-assisted: the game says who has an assist on the last death of the
+# victim. From then on its assists are the ones counted on that server, not those worked out from the hits.
+#
+
+sub game_assist
+{
+    my ($s, $e, $line) = @_;
+    my ($an, undef, $aid, $at, $flash, $vn, undef, $vid, $vt) = $line =~ $ASSISTED or return;
+    $flash ? ($s->{flashed} = 1) : ($s->{assisted} = 1);
+    my $r = $s->{round};
+    return unless $r && !$r->{void} && $e->{server};
+    return if $flash && !$set{flash};
+    my $vkey = key_of_id($vid, $vn);
+    my ($death) = grep { $_->{victim} eq $vkey } reverse @{ $r->{deaths} } or return;
+    my $killer = $death->{by} || $r->{who}{ $death->{killer} } or return;
+    my $a = $r->{respawned} ? credited($r, key_of_id($aid, $an)) : in_round($r, key_of_id($aid, $an), $at, $an, is_bot_id($aid));
+    return unless $a;
+    assist($r, $death, $a->{key}, $killer->{team}, $flash ? 1 : 0, $e->{server});
+    return;
+}
+
+# The hook player_player_action: Team Fortress 2 writes its kill assists that way
+sub player_player_action
+{
+    my ($e) = @_;
+    return unless defined $e->{action} && $e->{action} eq 'kill assist';
+    my ($s, $r) = playing($e) or return;
+    my ($player, $victim) = ($e->{player}, $e->{victim});
+    return unless $player && $victim;
+    $s->{assisted} = 1;
+    my $vkey = key_of($victim);
+    my ($death) = grep { $_->{victim} eq $vkey } reverse @{ $r->{deaths} } or return;
+    my $killer = $death->{by} || $r->{who}{ $death->{killer} } or return;
+    my $a = $r->{respawned} ? credited($r, key_of($player)) : in_round($r, key_of($player), $player->{team}, $player->{name}, $player->{is_bot});
+    return unless $a;
+    assist($r, $death, $a->{key}, $killer->{team}, 0, $e->{server});
+    return;
+}
+
+# "victim" blinded for 2.45 by "flasher" from flashbang: the victim is blind until then, from a player of the other
+# team (Counter-Strike 2 and Global Offensive)
+sub blinded
+{
+    my ($s, $e, $line) = @_;
+    my $r = $s->{round};
+    return unless $set{flash} && $r && !$r->{void};
+    my ($vn, undef, $vid, $vt, $seconds, $fn, undef, $fid, $ft) = $line =~ $BLINDED or return;
+    return if lc $vt eq lc $ft;
+    my $vkey = key_of_id($vid, $vn);
+    my $until = $e->{time} + POSIX::ceil($seconds);
+    my $fkey = key_of_id($fid, $fn);
+    $r->{blind}{$vkey}{$fkey} = $until if !defined $r->{blind}{$vkey}{$fkey} || $r->{blind}{$vkey}{$fkey} < $until;
+    return;
+}
+
+# The hook player_team: a player goes to another team, as the daemon sees it (the same as its line, read in line())
+sub player_team
+{
+    my ($e) = @_;
+    return unless $on && $e->{player} && $e->{server};
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    my $player = $e->{player};
+    team_change($s, key_of($player), $e->{team}, $player->{name}, $player->{is_bot}, $e->{time}, $e->{server}{game});
+    return;
+}
+
+# The hook player_leave: a player who leaves does not finish the round
+sub player_leave
+{
+    my ($e) = @_;
+    return unless $on && $e->{player};
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    left($s, key_of($e->{player}));
+    return;
+}
+
+
+##
+## The end of a round
+##
+
+#
+# void round_end (hashref server state, hashref event)
+#
+# The round is over: each player who played it to its end has a KAST round when he killed, assisted, survived or was
+# traded. Not counted: a round HLstatsZ counts nothing in (too few players, a plugin has the ranking off), a round
+# with nobody on a side, and for a player a round lost to a bot where bots are no opponents.
+#
+
+sub round_end
+{
+    my ($s, $e) = @_;
+    my $r = delete $s->{round} or return;
+    # (a round that ends: the game of that server says when one does)
+    $s->{unended} = 0;
+    if ($s->{no_end}) {
+        $s->{no_end} = 0;
+        report();
+    }
+    my $server = $e->{server} or return;
+    return if $r->{void};
+    my $now = $e->{time};
+
+    my $why = ranking_off($server);
+    if ($why) {
+        HLZ::log("a round on $s->{addr} is not counted: HLstatsZ counts nothing there now ($why)", 3);
+        return;
+    }
+    my %side;
+    $side{ lc $_->{team} }++ foreach grep { !$_->{gone} } values %{ $r->{who} };
+    if (keys %side < 2) {
+        HLZ::log("a round on $s->{addr} is not counted: one side only", 3);
+        return;
+    }
+
+    # Whether the hits are logged there: a hit in this round or before it on the map. A round with kills and no hit on
+    # a map without any is from a server that does not log them. (Not strict: of a game that can log them.)
+    my $logged = $r->{hits} || $s->{map}{hits} ? 1 : 0;
+    if (!$logged && $r->{kills} && !$s->{no_hits} && (!$r->{loose} || logs_hits($server))) {
+        $s->{no_hits} = 1;
+        report();
+    }
+
+    count_parts($s, $server, $now, $logged, [ sort { $a->{key} cmp $b->{key} } values %{ $r->{who} } ]) or return;
+    if ($s->{respawn}) {
+        # (a round played to its end: the game mode is not one where the players come back any more)
+        $s->{respawn} = 0;
+        report();
+    }
+    return;
+}
+
+# Whether the game of a server is one that logs its hits when it is asked to (mp_logdetail): Counter-Strike
+sub logs_hits
+{
+    my ($server) = @_;
+    my $game = defined $server->{game} ? $server->{game} : '';
+    return $ROUND_GAMES{ $real{$game} || lc $game } ? 1 : 0;
+}
+
+#
+# int count_parts (hashref server state, object server, int now, bool logged, arrayref parts[, bool lives])
+#
+# What is counted of a round: for each of these players of it (see part()) who is still there, a round, and a KAST
+# round when he killed, assisted, survived or was traded. Written (save_round()), added to what the map keeps for its
+# MVP, and told to the other plugins. Returns how many were counted.
+# A part is the round of a player; where the players come back (not strict) it is one of his lives, and the same
+# player can have several of them here, in their order.
+#
+
+sub count_parts
+{
+    my ($s, $server, $now, $logged, $parts, $lives) = @_;
+    my %present = map { (key_of($_) => $_) } HLZ::players($server);
+    my $map = defined $server->{map} && $server->{map} ne '' ? $server->{map} : $s->{map}{name};
+    my @counted;
+    foreach my $p (@$parts) {
+        next if $p->{gone} || $p->{bot};
+        # (Counter-Strike 2 and Global Offensive do not spawn a player who joins after the start: one who joined late
+        # played the round only when he did something in it)
+        next if $p->{late} && !$p->{active} && $LATE_SPAWN_NONE{ $real{ defined $server->{game} ? $server->{game} : '' } || '' };
+        my $player = $present{ $p->{key} } or next;    # (he left)
+        next if $player->{is_bot} || !$player->{playerid};
+        my %did = (
+            k => $p->{kills} > 0 ? 1 : 0,
+            a => $p->{assists} > 0 || ($set{flash} && $p->{flashes} > 0) ? 1 : 0,
+            s => $p->{alive} ? 1 : 0,
+            t => $p->{traded} ? 1 : 0,
+        );
+        my $kast = $did{k} || $did{a} || $did{s} || $did{t} ? 1 : 0;
+        next if !$kast && $p->{bot_death};
+        push @counted, { %$p, %did, kast => $kast, player => $player, playerid => $player->{playerid}, logged => $logged };
+    }
+    return 0 unless @counted;
+
+    save_round($server->{game}, $map, $now, \@counted);
+    $s->{map}{name} = $map;
+    $s->{map}{rounds}++;
+    foreach my $c (@counted) {
+        my $m = $s->{map}{who}{ $c->{key} } ||= { rounds => 0, kast => 0, k => 0, a => 0, s => 0, t => 0, kills => 0, deaths => 0, assists => 0, flashes => 0, damage => 0, dmg_rounds => 0, trades => 0 };
+        @$m{qw(name playerid key)} = ($c->{player}{name}, $c->{playerid}, $c->{key});
+        $m->{rounds}++;
+        $m->{$_} += $c->{$_} foreach qw(kast k a s t kills deaths assists flashes trades);
+        if ($c->{logged}) {
+            $m->{damage} += $c->{damage};
+            $m->{dmg_rounds}++;
+        }
+    }
+    HLZ::announce(round => (
+        map => $map, game => $server->{game}, lives => $lives ? 1 : 0,
+        players => [ map { my $c = $_; { playerid => $c->{playerid}, steamid => $c->{key}, name => $c->{player}{name}, team => $c->{team},
+            (map { $_ => $c->{$_} } qw(kast k a s t kills assists)), damage => $c->{logged} ? $c->{damage} : undef } } @counted ],
+    )) if defined &HLZ::announce;
+    return scalar @counted;
+}
+
+
+##
+## Not strict, where the players come back: a life is a round
+##
+
+#
+# void lives_due (hashref server state, object server, int now)
+#
+# The lives that ended long enough ago in the round that is played are counted: no trade can come any more for a death
+# older than the setting trade. Once a player came back in that round (came_back()); until then its deaths wait for
+# its end.
+#
+
+sub lives_due
+{
+    my ($s, $server, $now) = @_;
+    my $r = $s->{round} or return;
+    return unless $r->{respawned} && !$r->{void} && $server && @{ $r->{dead} };
+    # (nor a kill of his own from the grave, where the admin set a shorter time for a trade)
+    my $after = $set{trade} > $POSTHUMOUS ? $set{trade} : $POSTHUMOUS;
+    my (@due, @wait);
+    foreach my $p (@{ $r->{dead} }) {
+        next if $p->{done};
+        $now - $p->{died} > $after ? push(@due, $p) : push(@wait, $p);
+    }
+    $r->{dead} = \@wait;
+    lives_count($s, $r, $server, $now, \@due) if @due;
+    return;
+}
+
+#
+# void lives_end (hashref server state, hashref event, bool ended)
+#
+# A round where the players came back is over: the lives that ended in it are counted, and (ended: the game said the
+# round is over, or the map) those still lived, as survived. Not the lives still lived of a round that did not end:
+# the next one started, or the game started again.
+#
+
+sub lives_end
+{
+    my ($s, $e, $ended) = @_;
+    my $r = delete $s->{round} or return;
+    $s->{unended} = 0;
+    my $server = $e->{server} or return;
+    return if $r->{void};
+    my @lives = grep { !$_->{done} } @{ $r->{dead} };
+    if ($ended) {
+        # (HLstatsZ counts nothing there now: nobody survived a round that counts)
+        my $off = ranking_off($server) ? 1 : 0;
+        foreach my $p (grep { $_->{alive} && !$_->{done} } values %{ $r->{who} }) {
+            $p->{off} = $off;
+            push @lives, $p;
+        }
+    }
+    lives_count($s, $r, $server, $e->{time}, \@lives) if @lives;
+    return;
+}
+
+#
+# void lives_count (hashref server state, hashref round, object server, int now, arrayref lives)
+#
+# Lives of a round are counted, each as a round of its player: with a kill, an assist, survived or traded
+# (count_parts()). Not a life that ended while HLstatsZ counted nothing there, and none of a round only one side played.
+#
+
+sub lives_count
+{
+    my ($s, $r, $server, $now, $lives) = @_;
+    $_->{done} = 1 foreach @$lives;
+    $s->{map}{lives} = 1;
+    if (keys %{ $r->{sides} } < 2) {
+        HLZ::log("lives on $s->{addr} are not counted: one side only", 3);
+        return;
+    }
+    my $logged = $r->{hits} || $s->{map}{hits} ? 1 : 0;
+    if (!$logged && $r->{kills} && !$s->{no_hits} && logs_hits($server)) {
+        $s->{no_hits} = 1;
+        report();
+    }
+    # (in the order they ended, the ones still lived last: a player's streak goes from one life to his next)
+    my @parts = sort { ($a->{alive} ? 1 : 0) <=> ($b->{alive} ? 1 : 0) || ($a->{died} || 0) <=> ($b->{died} || 0) || $a->{key} cmp $b->{key} }
+                grep { !$_->{off} } @$lives;
+    count_parts($s, $server, $now, $logged, \@parts, 1) if @parts;
+    return;
+}
+
+#
+# string ranking_off (object server)
+#
+# Why HLstatsZ counts nothing on the server now (fewer players than its MinPlayers, nobody but bots against its
+# players where bots are ignored, a plugin has its ranking off), or "": the rule of the daemon, HLZ::not_counted(),
+# without its bonus round.
+#
+
+sub ranking_off
+{
+    my ($server) = @_;
+    my $why = HLZ::not_counted($server);
+    return $why eq 'bonus_round' ? '' : $why;
+}
+
+#
+# string not_counted (object server)
+#
+# Not strict: why the daemon itself counts nothing of what happens on the server now, a kill there, or "". What it
+# asks for every kill, HLZ::not_counted(): ranking_off() (fewer players than its MinPlayers...), and its bonus round
+# (from the end of a round until the next one starts on a server with BonusRoundIgnore, and whatever else the daemon
+# takes for one; never in a game that has none). So no line of the game has to say why nothing counts.
+#
+
+sub not_counted
+{
+    my ($server) = @_;
+    return HLZ::not_counted($server);
+}
+
+#
+# void save_round (string game, string map, int time, arrayref players)
+# void flush ()
+#
+# What a round adds for its players is kept in memory, and written with the rounds of the other servers by flush():
+# every half minute, before what reads it (!kast, the MVP of a map), at the end of a map and when the daemon stops;
+# every so many rounds while a log is imported (no timer runs then). One statement a table for all of them.
+#
+
+sub save_round
+{
+    my ($game, $map, $now, $list) = @_;
+    $queued_at = time() unless @queue;
+    my @players;
+    foreach my $c (@$list) {
+        my %row = (playerid => $c->{playerid}, team => substr(defined $c->{team} ? $c->{team} : '', 0, 32));
+        $row{$_} = $c->{$_} || 0 foreach @COUNTS;
+        $row{damage} = 0 unless $c->{logged};
+        push @players, \%row;
+    }
+    push @queue, [ $game, substr(defined $map ? $map : '', 0, 64), POSIX::strftime('%Y-%m-%d', localtime($now)), $now, \@players ];
+    flush() if @queue >= $QUEUE_ROUNDS;
+    return;
+}
+
+sub flush
+{
+    return unless @queue;
+    my @rounds = @queue;
+    @queue = ();
+
+    # A player's line is changed round after round, in their order: his streak goes on from one to the next. The days,
+    # sides and maps are added up first.
+    my (@players, %sum, @order);
+    my $add = sub {
+        my ($table, $key, $values) = @_;
+        my $line = $sum{$table}{$key};
+        if (!$line) {
+            $line = $sum{$table}{$key} = [ @$values ];
+            push @{ $order[ $table eq 'Daily' ? 0 : $table eq 'Sides' ? 1 : 2 ] }, $line;
+            return;
+        }
+        # (the first values are the key; the others are added)
+        $line->[$_] += $values->[$_] foreach 3 .. $#$values;
+        return;
+    };
+    foreach my $round (@rounds) {
+        my ($game, $map, $day, $now, $list) = @$round;
+        foreach my $c (@$list) {
+            my @counts = map { $c->{$_} } @COUNTS;
+            push @players, [ $c->{playerid}, $game, 1, @counts, $c->{kast}, $c->{kast}, $now ];
+            $add->('Daily', "$day\t$c->{playerid}\t$game", [ $day, $c->{playerid}, $game, 1, @counts ]);
+            $add->('Sides', "$c->{playerid}\t$game\t$c->{team}", [ $c->{playerid}, $game, $c->{team}, 1, $c->{kast} ]);
+            $add->('Maps', "$c->{playerid}\t$game\t$map", [ $c->{playerid}, $game, $map, 1, $c->{kast}, $c->{damage}, $c->{logged} ]);
+        }
+    }
+    my $added = 'kast = kast + VALUES(kast), kRounds = kRounds + VALUES(kRounds), aRounds = aRounds + VALUES(aRounds), sRounds = sRounds + VALUES(sRounds),
+        tRounds = tRounds + VALUES(tRounds), kills = kills + VALUES(kills), deaths = deaths + VALUES(deaths), assists = assists + VALUES(assists),
+        flashAssists = flashAssists + VALUES(flashAssists), damage = damage + VALUES(damage), dmgRounds = dmgRounds + VALUES(dmgRounds),
+        tradeKills = tradeKills + VALUES(tradeKills)';
+    write_rows("INSERT INTO hlstats_Kast_Players (playerId, game, rounds, kast, kRounds, aRounds, sRounds, tRounds, kills, deaths, assists, flashAssists,
+            damage, dmgRounds, tradeKills, streak, bestStreak, lastRound) VALUES %s
+        ON DUPLICATE KEY UPDATE rounds = rounds + VALUES(rounds), $added,
+            bestStreak = GREATEST(bestStreak, IF(VALUES(kast) > 0, streak + 1, 0)), streak = IF(VALUES(kast) > 0, streak + 1, 0), lastRound = VALUES(lastRound)",
+        \@players);
+    write_rows("INSERT INTO hlstats_Kast_Daily (day, playerId, game, rounds, kast, kRounds, aRounds, sRounds, tRounds, kills, deaths, assists, flashAssists,
+            damage, dmgRounds, tradeKills) VALUES %s
+        ON DUPLICATE KEY UPDATE rounds = rounds + VALUES(rounds), $added", $order[0] || []);
+    write_rows("INSERT INTO hlstats_Kast_Sides (playerId, game, side, rounds, kast) VALUES %s
+        ON DUPLICATE KEY UPDATE rounds = rounds + VALUES(rounds), kast = kast + VALUES(kast)", $order[1] || []);
+    write_rows("INSERT INTO hlstats_Kast_Maps (playerId, game, map, rounds, kast, damage, dmgRounds) VALUES %s
+        ON DUPLICATE KEY UPDATE rounds = rounds + VALUES(rounds), kast = kast + VALUES(kast), damage = damage + VALUES(damage), dmgRounds = dmgRounds + VALUES(dmgRounds)",
+        $order[2] || []);
+    return;
+}
+
+# The rows of a statement, $ROWS at a time: %s in the statement is where their ? go
+sub write_rows
+{
+    my ($sql, $rows) = @_;
+    return unless @$rows;
+    my $marks = '(' . join(', ', ('?') x @{ $rows->[0] }) . ')';
+    for (my $i = 0; $i < @$rows; $i += $ROWS) {
+        my @part = @$rows[ $i .. ($i + $ROWS - 1 < $#$rows ? $i + $ROWS - 1 : $#$rows) ];
+        my $done = HLZ::execute(sprintf($sql, join(', ', ($marks) x @part)), map { @$_ } @part);
+        say_once("the rounds could not be written: " . ($DBI::errstr || 'the database said no')) unless defined $done;
+    }
+    return;
+}
+
+
+##
+## The end of a map: its MVP, and what each player is told
+##
+
+# The hook map_change: the map that was played is over (its round that did not end is not one), a new one starts
+sub map_changed
+{
+    my ($e) = @_;
+    return unless $on && $e->{server};
+    my $s = server_of($e) or return;
+    if ($e->{stage} eq 'loading') {
+        if (my $r = $s->{round}) {
+            # (where the players come back, the round that is played ends with the map)
+            $r->{respawned} ? lives_end($s, $e, 1) : void($s, 'the map changed');
+        }
+        finish_map($s, $e->{server}, $e->{time}, 0);
+        $s->{map} = new_map($e->{server}, $e->{time});
+        @$s{qw(between warmup)} = (0, 0);
+        $s->{teams} = {};
+        $s->{map}{name} = $e->{map} if defined $e->{map} && $e->{map} ne '';
+    } else {
+        $s->{map}{name} = $e->{server}{map} if defined $e->{server}{map} && $e->{server}{map} ne '';
+        # (a game server sets its cvars again with a map: mp_logdetail is looked at again, and the MVP of the map that
+        # ended is told once the players are in)
+        check_logdetail($e->{server});
+        if (my $told = delete $s->{tell}) {
+            my $addr = $s->{addr};
+            HLZ::after(25 => sub { my $server = HLZ::server($addr); tell_map($server, $told) if $server; });
+        }
+    }
+    return;
+}
+
+#
+# void finish_map (hashref server state, object server, int time, bool now)
+#
+# The map is over: its MVP is the player with the best KAST among those who played enough of its rounds, when enough
+# of them did, and he has the KAST (and the ADR, where the hits are logged) the admin asks for. Ties: the better ADR,
+# then more kills. Written, given his points, and told to the other plugins; told in game now (the end of a match,
+# the players see the scores) or when the next map has started.
+#
+
+sub finish_map
+{
+    my ($s, $server, $now, $tell_now) = @_;
+    my $m = $s->{map};
+    return if !$m || $m->{done};
+    $m->{done} = 1;
+    flush();
+    return unless $m->{rounds} && $server;
+    my $game = $server->{game};
+    my @players = values %{ $m->{who} };
+    my $adr = sub { my ($p) = @_; return $p->{dmg_rounds} ? $p->{damage} / $p->{dmg_rounds} : undef };
+
+    my $mvp;
+    if ($set{mvp}) {
+        # Who played enough of the map: that many of its rounds. Where a life is a round (the players came back on
+        # it) the best have the fewest: there it is that many kills, assists and deaths together.
+        my $enough = $m->{lives} ? sub { $_[0]{kills} + $_[0]{assists} + $_[0]{deaths} } : sub { $_[0]{rounds} };
+        my @able = grep { $enough->($_) >= $set{mvp_rounds} } @players;
+        if (@able >= $set{mvp_players}) {
+            ($mvp) = sort {
+                $b->{kast} * $a->{rounds} <=> $a->{kast} * $b->{rounds}
+                || ($adr->($b) || 0) <=> ($adr->($a) || 0)
+                || $b->{kills} <=> $a->{kills}
+                || $b->{rounds} <=> $a->{rounds}
+                || $a->{key} cmp $b->{key}
+            } @able;
+            my $its_adr = $adr->($mvp);
+            undef $mvp if 100 * $mvp->{kast} < $set{mvp_kast} * $mvp->{rounds} || (defined $its_adr && $its_adr < $set{mvp_adr});
+        }
+    }
+
+    my %told = (map => $m->{name}, game => $game, players => [ grep { $_->{rounds} >= 1 } @players ], lives => $m->{lives});
+    if ($mvp) {
+        my $player = HLZ::player($server, $mvp->{key});
+        my $points = $set{points} && $player && !HLZ::importing() ? $set{points} : 0;
+        HLZ::give_points($player, $points) if $points;
+        my $its_adr = $adr->($mvp);
+        HLZ::execute("
+            INSERT INTO hlstats_Kast_Mvps (game, serverId, map, playerId, endTime, rounds, kast, damage, dmgRounds, kills, assists, points)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ", $game, $server->{id} || 0, substr($m->{name}, 0, 64), $mvp->{playerid}, $now, $mvp->{rounds}, $mvp->{kast}, $mvp->{damage}, $mvp->{dmg_rounds},
+           $mvp->{kills}, $mvp->{assists}, $points);
+        HLZ::execute("UPDATE hlstats_Kast_Players SET mvps = mvps + 1 WHERE playerId = ? AND game = ?", $mvp->{playerid}, $game);
+        # (an action of his too: the award KAST MVP of the game goes each day to the player who was MVP most often)
+        HLZ::player_action($server, $mvp->{playerid}, $MVP_ACTION, @MVP_ACTION, points => $points)
+            if defined &HLZ::player_action;
+        HLZ::log(sprintf("MVP of %s: %s, KAST %d%% (%d of %d %s)%s", $m->{name}, $mvp->{name}, percent($mvp->{kast}, $mvp->{rounds}),
+            $mvp->{kast}, $mvp->{rounds}, $m->{lives} ? 'lives' : 'rounds', $points ? ", $points points" : ''));
+        HLZ::announce(mvp => (
+            player => $player, playerid => $mvp->{playerid}, steamid => $mvp->{key}, name => $mvp->{name}, map => $m->{name}, game => $game,
+            rounds => $mvp->{rounds}, kast => percent($mvp->{kast}, $mvp->{rounds}), adr => defined $its_adr ? int($its_adr + 0.5) : undef, points => $points,
+        )) if defined &HLZ::announce;
+        $told{mvp} = { %$mvp, points => $points };
+    }
+    return if HLZ::importing();
+    if ($tell_now) {
+        tell_map($server, \%told);
+    } else {
+        $s->{tell} = \%told;
+    }
+    return;
+}
+
+#
+# void tell_map (object server, hashref told)
+#
+# The MVP of the map to everybody, and to each player his own KAST of it.
+#
+
+sub tell_map
+{
+    my ($server, $told) = @_;
+    return unless $on && $server;
+    my $mvp = $told->{mvp};
+    # (where the players came back on that map, its rounds were lives)
+    my $rounds = $told->{lives} ? 'lives' : 'rounds';
+    if ($mvp && $set{say}) {
+        HLZ::show($server, 'chat', sprintf("{olive}KAST{default} MVP of {gold}%s{default}: {green}%s{default} %d%%, %d of %d $rounds%s%s", $told->{map},
+            $mvp->{name}, percent($mvp->{kast}, $mvp->{rounds}), $mvp->{kast}, $mvp->{rounds},
+            $mvp->{dmg_rounds} ? sprintf(", ADR %d", $mvp->{damage} / $mvp->{dmg_rounds} + 0.5) : '', $mvp->{points} ? " (+$mvp->{points} points)" : ''));
+    }
+    return unless $set{summary};
+    # (who played three rounds of it; where they were lives, anyone who had one)
+    foreach my $p (grep { $_->{rounds} >= ($told->{lives} ? 1 : 3) } @{ $told->{players} }) {
+        my $player = HLZ::player($server, $p->{key}) or next;
+        next if $player->{is_bot};
+        HLZ::show($player, 'chat', sprintf("{olive}KAST{default} on %s: {gold}%d%%{default} (%d of %d $rounds) - K %d, A %d, S %d, T %d%s", $told->{map},
+            percent($p->{kast}, $p->{rounds}), $p->{kast}, $p->{rounds}, $p->{k}, $p->{a}, $p->{s}, $p->{t},
+            $p->{dmg_rounds} ? sprintf(", ADR %d", $p->{damage} / $p->{dmg_rounds} + 0.5) : ''));
+    }
+    return;
+}
+
+# The percent of a part, to the nearest whole number
+sub percent
+{
+    my ($part, $all) = @_;
+    return $all ? int(100 * $part / $all + 0.5) : 0;
+}
+
+# 1234567 as 1,234,567
+sub number
+{
+    my ($n) = @_;
+    1 while $n =~ s/^(-?\d+)(\d{3})/$1,$2/;
+    return $n;
+}
+
+
+##
+## In game: !kast
+##
+
+#
+# The hook chat: "kast" tells a player his KAST (this map, and on the ladder of the game); "kast top" the three best
+# of the ladder.
+#
+
+sub chat
+{
+    my ($e) = @_;
+    return unless $on && $set{say} && defined $e->{message} && $e->{message} =~ /^\/?(?:kast|kast\s*top|top\s*kast)\s*\z/i;
+    my $top = $e->{message} =~ /top/i ? 1 : 0;
+    my ($server, $player) = ($e->{server}, $e->{player});
+    return unless $server && $player && counted($server);
+    my $game = $server->{game};
+    lives_due($srv{ defined $e->{addr} ? $e->{addr} : '' }, $server, $e->{time}) if $srv{ defined $e->{addr} ? $e->{addr} : '' };
+    flush();
+
+    if ($top) {
+        my $sth = HLZ::query("
+            SELECT p.lastName, k.kast, k.rounds FROM hlstats_Kast_Players AS k JOIN hlstats_Players AS p ON p.playerId = k.playerId
+            WHERE k.game = ? AND k.rounds >= ? AND p.hideranking = 0
+            ORDER BY k.kast / k.rounds DESC, k.rounds DESC, k.playerId ASC LIMIT 3
+        ", $game, $set{min_rounds}) or return;
+        my @best;
+        while (my ($name, $kast, $rounds) = $sth->fetchrow_array) {
+            push @best, sprintf("%d. {green}%s{default} %d%%", scalar(@best) + 1, $name, percent($kast, $rounds));
+        }
+        $sth->finish;
+        HLZ::show($player, 'chat', @best ? "{olive}KAST{default} top: " . join(' - ', @best) : "{olive}KAST{default}: nobody has played $set{min_rounds} rounds yet");
+        return;
+    }
+
+    my $s = $srv{ defined $e->{addr} ? $e->{addr} : '' };
+    my $here = $s && $s->{map} ? $s->{map}{who}{ key_of($player) } : undef;
+    my @said;
+    my $sth = $player->{playerid} ? HLZ::query("SELECT kast, rounds, damage, dmgRounds FROM hlstats_Kast_Players WHERE playerId = ? AND game = ?", $player->{playerid}, $game) : undef;
+    my ($kast, $rounds, $damage, $dmg_rounds) = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    if ($rounds) {
+        if ($rounds >= $set{min_rounds}) {
+            my $rank = HLZ::query("
+                SELECT COUNT(*) FROM hlstats_Kast_Players AS k JOIN hlstats_Players AS p ON p.playerId = k.playerId
+                WHERE k.game = ? AND k.rounds >= ? AND p.hideranking = 0 AND (k.kast * ? > ? * k.rounds OR (k.kast * ? = ? * k.rounds AND k.rounds > ?))
+            ", $game, $set{min_rounds}, $rounds, $kast, $rounds, $kast, $rounds);
+            my ($above) = $rank ? $rank->fetchrow_array : ();
+            $rank->finish if $rank;
+            push @said, sprintf("{gold}%d%%{default} in %s rounds, #%d", percent($kast, $rounds), number($rounds), ($above || 0) + 1);
+        } else {
+            push @said, sprintf("{gold}%d%%{default} in %d rounds (on the ladder in %d more)", percent($kast, $rounds), $rounds, $set{min_rounds} - $rounds);
+        }
+        push @said, sprintf("ADR %d", $damage / $dmg_rounds + 0.5) if $dmg_rounds;
+    }
+    push @said, sprintf("this map %d%% (%d of %d)", percent($here->{kast}, $here->{rounds}), $here->{kast}, $here->{rounds}) if $here && $here->{rounds};
+    HLZ::show($player, 'chat', @said ? "{olive}KAST{default} " . join(', ', @said) : "{olive}KAST{default}: no round counted yet");
+    return;
+}
+
+
+##
+## The servers
+##
+
+# The hook server_up: a server is tracked; its hits must be logged
+sub server_up
+{
+    my ($e) = @_;
+    return unless $on && $e->{server};
+    server_of($e) or return;
+    check_logdetail($e->{server});
+    return;
+}
+
+# The hooks server_down and config_reload: the daemon lets go of a server, or of all of them
+sub server_gone
+{
+    my ($e) = @_;
+    flush();
+    if ($e->{event} eq 'server_down') {
+        delete $srv{ defined $e->{addr} ? $e->{addr} : '' };
+    } else {
+        %srv = ();
+    }
+    return;
+}
+
+#
+# void check_logdetail (object server)
+#
+# The hits (mp_logdetail) make the assists and the ADR. The game server is asked whether it logs those of the
+# enemies; when it does not, it is told to (with the admin's leave, the setting logdetail), or the admin is told.
+#
+
+sub check_logdetail
+{
+    my ($server) = @_;
+    return unless $on && $server && counted($server) && !HLZ::importing() && defined &HLZ::ask;
+    my $addr = "$server->{address}:$server->{port}";
+    HLZ::ask($server, 'mp_logdetail' => sub {
+        my ($server, $answer) = @_;
+        return unless $on && $server && defined $answer;
+        my ($value) = $answer =~ /mp_logdetail"?\s*(?:=|is)\s*"?(-?\d+)/i or return;
+        my $s = $srv{$addr} or return;
+        $s->{logdetail} = $value;
+        return if $value & 1;
+        if ($set{logdetail}) {
+            HLZ::rcon($server, 'mp_logdetail ' . ($value | 1));
+            $s->{logdetail} = $value | 1;
+            HLZ::log("mp_logdetail " . ($value | 1) . " on $server->{name}: its hits are logged now, for the assists and the ADR");
+        } elsif (!$s->{no_hits}) {
+            $s->{no_hits} = 1;
+            report();
+        }
+    });
+    return;
+}
+
+
+##
+## Every few seconds
+##
+
+#
+# void tick ()
+#
+# The settings when they are a minute old, and once a day the days older than the admin keeps.
+#
+
+sub tick
+{
+    my $now = time();
+    refresh() if $now >= $next_refresh;
+    # (not strict, where the players come back: the lives that are over, at the time of the server's own lines, less
+    # a few seconds for a line that is still on its way)
+    foreach my $addr ($on ? keys %srv : ()) {
+        my $s = $srv{$addr};
+        next unless $s->{round} && $s->{round}{respawned} && $s->{at};
+        my $server = HLZ::server($addr) or next;
+        lives_due($s, $server, $s->{at}[0] + ($now - $s->{at}[1]) - $LATE);
+    }
+    flush() if @queue && $now - $queued_at >= $QUEUE_SECONDS;
+    return unless $on;
+    my $today = POSIX::strftime('%Y-%m-%d', localtime($now));
+    if ($set{keep} && $pruned ne $today) {
+        $pruned = $today;
+        my $before = POSIX::strftime('%Y-%m-%d', localtime($now - $set{keep} * 86400));
+        HLZ::execute("DELETE FROM hlstats_Kast_Daily WHERE day < ?", $before);
+    }
+    return;
+}
+
+1;

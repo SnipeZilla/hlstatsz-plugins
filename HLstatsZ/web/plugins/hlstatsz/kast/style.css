@@ -1,0 +1,103 @@
+/* KAST: its page (the ladder of a game), its settings in the admin panel, and its part of the page of a player */
+.kast-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; }
+.kast-tabs, .kast-periods { display: flex; flex-wrap: wrap; gap: 6px; }
+.kast-tabs a, .kast-periods a { padding: 6px 14px; border-radius: 6px; border: var(--card-border); text-decoration: none; font-weight: 600; }
+.kast-periods a { padding: 4px 12px; font-size: .92em; }
+.kast-tabs a.active, .kast-tabs a:hover, .kast-periods a.active, .kast-periods a:hover { background: var(--button-bg); color: var(--button-color); border-color: transparent; }
+.kast-sub { margin: 22px 0 8px; font-size: 1.1em; }
+.kast-note, .kast-muted { opacity: .7; }
+.kast-foot { margin-top: 10px; font-size: .9em; }
+.kast-empty { margin: 24px 0; opacity: .8; }
+.kast-games { line-height: 2; }
+.kast-lead { font-size: 1.05em; max-width: 70em; }
+
+/* A KAST, in the colour of where it is among the players of the ladder */
+.kast-pct { font-weight: 700; }
+.kast-top { color: #f5c542; }
+.kast-good { color: #62d26f; }
+.kast-low { color: #f0a04b; }
+.kast-bottom { color: #f0666a; }
+.kast-up { color: #62d26f; }
+.kast-down { color: #f0666a; }
+.kast-table td, .kast-table th { vertical-align: middle; }
+.kast-table th a { color: inherit; text-decoration: none; }
+.kast-table th.kast-sorted a { text-decoration: underline; text-underline-offset: 3px; }
+.kast-main { font-size: 1.05em; }
+
+/* K, A, S and T in a line of the ladder: four small bars */
+.kast-split { display: inline-flex; align-items: flex-end; gap: 3px; height: 22px; vertical-align: middle; }
+.kast-split > span { position: relative; display: inline-block; width: 9px; height: 100%; border-radius: 2px; background: rgba(154, 167, 180, .18); }
+.kast-split i { position: absolute; left: 0; right: 0; bottom: 0; border-radius: 2px; }
+.kast-split-k i, .kast-row-k .kast-meter i, .kast-letter-k b, .kast-chip-k { background: #e8613a; }
+.kast-split-a i, .kast-row-a .kast-meter i, .kast-letter-a b, .kast-chip-a { background: #f3c93a; }
+.kast-split-s i, .kast-row-s .kast-meter i, .kast-letter-s b, .kast-chip-s { background: #62d26f; }
+.kast-split-t i, .kast-row-t .kast-meter i, .kast-letter-t b, .kast-chip-t { background: #66c0f4; }
+
+/* The chips of the card on the page of a player */
+.kast-chips { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 3px; }
+.kast-chip { display: inline-block; padding: 0 4px; border-radius: 4px; font-size: .78em; font-weight: 700; line-height: 1.6; color: #10161c; white-space: nowrap; }
+
+/* The MVPs: the most of them */
+.kast-most { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+.kast-most > div { padding: 4px 16px 12px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
+.kast-most ol { margin: 0; padding-left: 1.4em; line-height: 1.9; }
+.kast-most b { margin-left: 6px; }
+
+/* One player */
+.kast-player-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
+.kast-player-head h1 { margin: 0; font-size: 1.45em; }
+.kast-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.kast-tile { padding: 12px 14px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); display: flex; flex-direction: column; gap: 3px; }
+.kast-tile > span { font-size: .8em; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+.kast-tile b { font-size: 1.6em; line-height: 1.15; }
+.kast-tile small { opacity: .75; }
+.kast-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 24px; }
+.kast-bars { display: flex; flex-direction: column; gap: 8px; }
+.kast-row { display: grid; grid-template-columns: 10.5em 1fr 4.2em 7em; align-items: center; gap: 10px; }
+.kast-row b { text-align: right; }
+.kast-row small { opacity: .7; }
+.kast-meter { position: relative; display: block; height: 10px; border-radius: 5px; background: rgba(154, 167, 180, .18); overflow: hidden; }
+.kast-meter i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; background: #66c0f4; }
+.kast-cell-meter { min-width: 120px; }
+.kast-graph { display: block; width: 100%; height: auto; max-height: 260px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
+.kast-graph-bar { fill: #9aa7b4; }
+.kast-graph-bar.is-up { fill: #62d26f; }
+.kast-graph-grid { stroke: currentColor; stroke-width: 1; opacity: .12; }
+.kast-graph-mine { stroke: #66c0f4; stroke-width: 2; }
+.kast-graph-median { stroke: #f3c93a; stroke-width: 1.5; stroke-dasharray: 6 5; }
+.kast-graph-text { fill: currentColor; font-size: 11px; opacity: .6; }
+.kast-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; font-size: .9em; }
+.kast-legend i { display: inline-block; width: 18px; height: 0; margin-right: -8px; vertical-align: middle; }
+.kast-key-mine { border-top: 2px solid #66c0f4; }
+.kast-key-median { border-top: 2px dashed #f3c93a; }
+
+/* How it works: the four letters */
+.kast-letters { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 12px 0 6px; }
+.kast-letter { display: flex; gap: 12px; padding: 12px 14px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
+.kast-letter > b { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 8px; font-size: 20px; color: #10161c; }
+.kast-letter-title { margin: 2px 0 4px; font-weight: 700; }
+.kast-letter p { margin: 0; opacity: .85; }
+
+/* The settings, in the admin panel */
+.kast-admin .kast-games-admin { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 18px; margin: 6px 0 10px; }
+.kast-admin .kast-game-admin { display: flex; flex-direction: column; gap: 3px; }
+.kast-admin .kast-server { margin-left: 22px; font-size: .92em; }
+.kast-admin .kast-server small { opacity: .6; }
+.kast-admin .kast-server-row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 14px; }
+.kast-admin .kast-loose { font-size: .92em; white-space: nowrap; }
+.kast-admin .kast-loose small { opacity: .6; }
+.kast-admin .kast-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 22px; align-items: end; }
+.kast-admin .kast-fields label { display: flex; flex-direction: column; gap: 3px; }
+.kast-admin .kast-fields label > span { font-size: .85em; opacity: .8; }
+.kast-admin label.kast-tick { flex-direction: row; display: flex; align-items: center; gap: 8px; }
+.kast-admin .kast-fields input[type="number"] { width: 110px; }
+.kast-admin .kast-danger { color: #e06c6c; }
+/* A tick that takes something away (a server not counted, every KAST erased): red when it is ticked */
+.kast-admin .kast-server input[type="checkbox"], .kast-admin .kast-danger input[type="checkbox"] { accent-color: #e06c6c; }
+.kast-admin .kast-bar { justify-content: flex-start; margin-top: 14px; }
+.kast-admin [data-tooltip] { cursor: help; border-bottom: 1px dotted currentColor; }
+
+@media (max-width: 600px) {
+    .kast-row { grid-template-columns: 9.8em 1fr 3.6em; }
+    .kast-row small { display: none; }
+}

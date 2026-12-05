@@ -1,0 +1,10 @@
+{
+    "name": "Matches",
+    "version": "1.0.0",
+    "api": 1,
+    "daemon": "Match.plib",
+    "nav": "matches.nav",
+    "author": "SnipeZilla",
+    "url": "https://github.com/SnipeZilla",
+    "description": "Tournaments that players set up and register into, their brackets, and the matches the daemon runs and scores on the tracked servers. The daemon needs its side of the plugin: plugins/hlstatsz/Match.plib."
+}

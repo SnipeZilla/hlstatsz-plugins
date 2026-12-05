@@ -1,0 +1,69 @@
+/* Advertisement: its page of the admin panel. (No class here is named after an ad: ad blockers hide those.) */
+.hlzm-muted { opacity: .6; font-weight: normal; font-size: .9em; margin-left: 6px; }
+
+/* Steam: the key and the group, side by side */
+.hlzm-steam { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; }
+.hlzm-steam label { display: inline-flex; align-items: center; gap: 8px; }
+.hlzm-steam input[type="text"] { max-width: 100%; }
+
+/* A list: the names of its columns once, then its lines, each with the same columns */
+.hlzm-row { display: grid; gap: 8px; align-items: center; }
+.hlzm-cols-servers { grid-template-columns: 52px minmax(120px, 1.3fr) minmax(120px, 1fr) 84px 96px 74px; }
+.hlzm-cols-player  { grid-template-columns: 52px minmax(120px, 1fr) minmax(170px, 1.4fr) 70px 84px 96px 74px; }
+.hlzm-cols-check   { grid-template-columns: minmax(120px, 1fr) minmax(160px, 1.2fr) 84px minmax(130px, 1fr) 84px 74px; }
+.hlzm-row select, .hlzm-row input[type="number"] { width: 100%; min-width: 0; box-sizing: border-box; }
+.hlzm-head { margin: 8px 0 4px; padding: 0 11px; font-size: .8em; opacity: .7; }
+.hlzm-head span { justify-self: start; }
+.hlzm-head span[data-tooltip] { border-bottom: 1px dotted currentColor; cursor: help; }
+
+.hlzm-item { margin: 0 0 8px; padding: 8px 10px; border-radius: 6px; background: var(--card-bg); border: var(--card-border); }
+.hlzm-item.is-off .hlzm-text, .hlzm-item.is-off .hlzm-if, .hlzm-item.is-off .hlzm-chips { opacity: .5; }
+.hlzm-item .hlzm-text { display: block; width: 100%; margin-top: 8px; box-sizing: border-box; }
+/* A message: its text, and next to it what else must be true (under it, where there is no room) */
+.hlzm-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 8px; }
+.hlzm-line .hlzm-text { flex: 2 1 340px; width: auto; min-width: 0; margin-top: 0; }
+.hlzm-if { flex: 1 1 250px; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hlzm-if > span { border-bottom: 1px dotted currentColor; cursor: help; font-size: .85em; opacity: .7; }
+.hlzm-if input { flex: 1; width: auto; min-width: 0; box-sizing: border-box; }
+.hlzm-tick { white-space: nowrap; }
+.hlzm-remove { color: #e06c6c; white-space: nowrap; justify-self: end; }
+
+/* A number that the choice next to it does not have is not shown, and keeps its place */
+.hlzm-value { visibility: hidden; }
+.hlzm-row:has(.hlzm-cond option:is([value="join_low"], [value="join_high"], [value="join_top"]):checked) .hlzm-value,
+.hlzm-row:has(.hlzm-kind option:is([value="hours"], [value="ping"]):checked) .hlzm-value { visibility: visible; }
+.hlzm-row:has(.hlzm-action option:not([value="2"]):checked) .hlzm-after { visibility: hidden; }
+
+/* The words and the colours of a message: a click puts one in */
+.hlzm-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 2px; margin-top: 6px; font-size: .78em; }
+.hlzm-chips span { padding: 0 5px; border-radius: 3px; font-family: monospace; opacity: .75; cursor: pointer; user-select: none; }
+.hlzm-chips span:hover { opacity: 1; background: rgba(127, 127, 127, .35); }
+.hlzm-chips .hlzm-sw { width: 13px; height: 13px; padding: 0; border-radius: 2px; border: 1px solid rgba(127, 127, 127, .6); box-sizing: border-box;
+                       opacity: 1; text-align: center; line-height: 11px; font-size: 10px; }
+.hlzm-chips .hlzm-sw:hover { border-color: #fff; }
+.hlzm-chips .hlzm-sw:nth-of-type(1 of .hlzm-sw) { margin-left: 10px; }
+
+.hlzm-bar { display: flex; gap: 8px; margin: 10px 0 0; }
+
+.hlzm-exempt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; }
+.hlzm-exempt > span[data-tooltip] { border-bottom: 1px dotted currentColor; cursor: help; }
+.hlzm-player { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 14px; background: rgba(127, 127, 127, .16); }
+
+.hlzm-section { margin: 0 0 14px; }
+.hlzm-section > summary { cursor: pointer; font-weight: bold; padding: 8px 0; }
+.hlzm-table { width: 100%; }
+.hlzm-table th, .hlzm-table td { padding: 6px 8px; text-align: center; }
+.hlzm-table th.left, .hlzm-table td.left { text-align: left; }
+.hlzm-conds p { margin: 0 0 10px; line-height: 1.6; }
+.hlzm-conds tbody th { padding-top: 12px; font-size: .9em; opacity: .8; }
+.hlzm-conds code { white-space: nowrap; }
+
+/* A narrow screen: the choices of a line fold, and the names of the columns go */
+@media (max-width: 860px) {
+    .hlzm-head { display: none; }
+    .hlzm-cols-servers, .hlzm-cols-player, .hlzm-cols-check { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+    .hlzm-value, .hlzm-row .hlzm-after { display: none; visibility: visible; }
+    .hlzm-row:has(.hlzm-cond option:is([value="join_low"], [value="join_high"], [value="join_top"]):checked) .hlzm-value,
+    .hlzm-row:has(.hlzm-kind option:is([value="hours"], [value="ping"]):checked) .hlzm-value,
+    .hlzm-row:has(.hlzm-action option[value="2"]:checked) .hlzm-after { display: block; }
+}

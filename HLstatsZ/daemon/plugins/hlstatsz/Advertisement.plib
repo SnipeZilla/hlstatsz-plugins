@@ -1,0 +1,1513 @@
+# HLstatsZ - Real-time player and clan rankings and statistics
+# Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+# Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+#
+# HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+# HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+# This version is released under the GNU General Public License v2 or later.
+# 
+# For current support and updates:
+#    https://snipezilla.com
+#    https://github.com/SnipeZilla
+#    https://forums.alliedmods.net/forumdisplay.php?f=156
+#
+# Advertisement: what a server says to its players, and what it asks of them.
+#
+
+package HLZ::Plugin::Advertisement;
+
+use strict;
+use warnings;
+use POSIX ();
+
+HLZ::plugin(
+    name        => 'Advertisement',
+    version     => '1.0.0',
+    api         => 1,
+    author      => 'SnipeZilla',
+    description => 'What a server says to its players (timed messages, welcomes, events), and what it asks of them (hours in the game, Steam group, ping)',
+    url         => 'https://github.com/SnipeZilla',
+);
+
+die "it needs HLZ::show(), HLZ::colors(), HLZ::pings(), HLZ::ask(), HLZ::http_get(), HLZ::kick() and HLZ::is_admin(): update HLstatsZ\n"
+    unless defined &HLZ::show && defined &HLZ::colors && defined &HLZ::pings && defined &HLZ::ask && defined &HLZ::http_get
+        && defined &HLZ::kick && defined &HLZ::steamid64 && defined &HLZ::json_decode && defined &HLZ::settings && defined &HLZ::is_admin;
+
+# Where Steam is asked, and how one of several messages is chosen (our: a test puts its own here)
+our $STEAM  = 'https://api.steampowered.com';
+our $RANDOM = sub { return int(rand($_[0])) };
+
+# The settings are read again after this many seconds, and what is waited for is looked at every so many
+my $REFRESH = 60;
+my $TICK    = 3;
+# Steam is given this many seconds to answer
+my $STEAM_SECONDS = 10;
+# Hours that are not shown are asked a second time after this many seconds
+my $CONFIRM_AFTER = 8;
+# A player below the minimum is asked about again when he comes back this many seconds later at the earliest, one
+# whose hours are not shown sooner: he may have just changed his privacy settings
+my $RECHECK         = 300;
+my $RECHECK_PRIVATE = 60;
+# Steam is left alone this many seconds after it failed to answer, and after it refused (the key, or "too many")
+my $QUIET         = 60;
+my $QUIET_REFUSED = 300;
+# A question that could not be sent (too many are waited for) is tried again this many times
+my $BUSY_TRIES = 10;
+# The pings of a server are asked every so many seconds, and not for this long after it loads a map
+my $PING_EVERY     = 20;
+my $PING_AFTER_MAP = 45;
+# A timed message comes back after this many seconds at least; a menu stays this many
+my $EVERY_MIN    = 10;
+my $MENU_SECONDS = 15;
+# What was done is kept this many days
+my $LOG_DAYS = 30;
+# The same problem is printed again after this many seconds
+my $PROBLEM_EVERY = 600;
+
+# A member of the Steam group is remembered this many seconds
+my $MEMBER_SECONDS = 86400;
+# The next map of a server is asked every so many seconds, this many after it loads a map, and again after this many
+# when it did not say
+my $NEXTMAP_EVERY     = 60;
+my $NEXTMAP_AFTER_MAP = 20;
+my $NEXTMAP_RETRY     = 15;
+# The time limit of a map and the time of a round are asked every so many seconds
+my $CLOCK_EVERY = 60;
+
+# The Steam app of a game, by its code in HLstatsZ (hlstats_Games.code, or its realgame). The hours of another game
+# cannot be asked.
+my %APPID = (
+    cstrike => 10, tfc => 20, dod => 30, valve => 70,
+    css => 240, dods => 300, hl2mp => 320, tf => 440, l4d => 500, l4d2 => 550,
+    csgo => 730, cs2 => 730,
+    zps => 17500, aoc => 17510, pvkii => 17570, dystopia => 17580, insmod => 17700, nd => 17710,
+    dinodday => 70000, nts => 244630, ff => 253530, fof => 265630,
+);
+# The number of a Steam group as the Web API writes it is this much less than the one in its address (/gid/...)
+my $GROUP_BASE = '103582791429521408';
+
+my %DEFAULT = (
+    team_seconds => 90,
+    ping_seconds => 60,
+    exempt_hours => 0,
+);
+
+my %EVENT   = map { $_ => 1 } qw(timer join death map map_end round_start round_end);
+my %DISPLAY = map { $_ => 1 } qw(chat center hint menu);
+my %KIND    = map { $_ => 1 } qw(hours group hidden ping);
+# What a condition of a message can be about, and its kind. The ones about the player are for what is told to one.
+my %FIELD = (
+    new => 'flag', anniversary => 'flag',
+    days => 'number', activity => 'number', years => 'number', change => 'number', rank => 'number', points => 'number',
+    kills => 'number', hours => 'number', country => 'list',
+    players => 'number', hour => 'number', map => 'list', weekday => 'list', date => 'date',
+);
+my %PERSONAL = map { $_ => 1 } qw(new anniversary days activity years change rank points kills hours country);
+
+my $on = 0;              # switched on on the website, with its tables
+my %set;                 # the settings
+my @messages;            # the messages that are on, in the order they were written
+my %of_server;           # "ip:port" => the messages of that server, by event: worked out when they are needed
+my %turn;                # "ip:port" => { seconds => the turn the timed messages of that server are at }
+my %last_chat;           # who => the last line of chat he was shown (see say_to)
+my @checks;              # what is asked of the players: the lines the admin wrote
+my %asked_of;            # "ip:port" => what is asked on that server, by kind: worked out when it is needed
+my %group;               # the Steam group of the site: as (what the admin wrote), url, name, id and id64 (its number)
+my %member;              # SteamID64 => when Steam said he is in the group
+my %nextmap;             # "ip:port" => { map: the next map of that server ('' not known), at: when it is asked next }
+my %clock;               # "ip:port" => what is known of the time on that server, for what is said before an end:
+                         #   round (counts its rounds), roundtime (the seconds of a round), map_start (when the clock
+                         #   of the map started), timelimit (the seconds of a map), said (before the end of the map:
+                         #   seconds before => 1), ask_at (when the game server is asked next)
+my %games;               # code of a game => { name, realgame }
+my %seen;                # "ip:port/uniqueid" => what is known of a player who is on a server
+my %next_ping;           # "ip:port" => when its pings are asked next
+my $next_refresh = 0;
+my $next_prune   = 0;
+my $can_ask      = 0;    # it has a key that can be one, and https
+my $quiet_until  = 0;    # Steam failed or refused: it is not asked before then
+my %problem      = (setup => '', steam => '');    # what keeps Steam from being asked: how it is set up, or Steam itself
+my %problem_said;        # problem => when it was last printed
+
+HLZ::on([qw(player_connect player_enter player_team)] => \&player_seen);
+HLZ::on(player_leave => \&player_left);
+HLZ::on([qw(server_down config_reload)] => \&server_gone);
+HLZ::on(kill => \&player_died);
+HLZ::on(map_change => \&map_changed);
+HLZ::on(world_action => \&world_action);
+HLZ::every($TICK => \&tick);
+refresh();
+
+
+##
+## The settings
+##
+
+#
+# void refresh ()
+#
+# Reads the settings again: whether the plugin is on, its options, its messages, what it asks of the players, the
+# games. And tells the website that this side is running, and what keeps it from asking Steam.
+#
+
+sub refresh
+{
+    return if HLZ::importing();    # (a log is imported: nobody is on a server)
+    my $now = time();
+    $next_refresh = $now + $REFRESH;
+
+    # Off on the website, or not known there: nothing is said, nothing is asked, nothing is written
+    if (!HLZ::enabled()) {
+        %problem = (setup => '', steam => '');
+        HLZ::problem('');
+        return off();
+    }
+    my %option = %{ HLZ::settings() };
+    my $sth;
+
+    my $was = $on;
+    $problem{setup} = '';
+    $on = 1;
+    if (!$was && !(HLZ::has_table('hlstats_Ads_Messages') && HLZ::has_table('hlstats_Ads_Steam'))) {
+        $on = 0;
+        problem(setup => "its tables are not in the database: open Admin > Plugins > Manage Plugins on the website");
+    } elsif (!$was && !(HLZ::has_table('hlstats_Ads_Checks') && HLZ::has_column('hlstats_Ads_Messages', 'conditions'))) {
+        $on = 0;
+        problem(setup => "its tables are the ones of an older release: open Admin > Plugins > Manage Plugins on the website");
+    }
+    if (!$on) {
+        off();
+    } else {
+        HLZ::log("on") unless $was;
+        my $old_key = defined $set{key} ? $set{key} : '';
+        my $number = sub {
+            my ($key, $min, $max) = @_;
+            my $value = $option{$key};
+            return $DEFAULT{$key} unless defined $value && $value =~ /^\d{1,6}\z/;
+            return $value < $min ? $min : $value > $max ? $max : $value + 0;
+        };
+        %set = (
+            key          => defined $option{steam_key} ? $option{steam_key} : '',
+            group        => defined $option{steam_group} ? $option{steam_group} : '',
+            team_seconds => $number->('team_seconds', 0, 600),
+            ping_seconds => $number->('ping_seconds', 20, 600),
+            exempt_hours => $number->('exempt_hours', 0, 100000),
+        );
+        $set{key} =~ s/\s+//g;
+        $set{group} =~ s/^\s+|\s+\z//g;
+        $quiet_until = 0 if $set{key} ne $old_key;    # (a key that was refused, and the admin gave another)
+        # Another group than before: who is in it is not known any more
+        if (!defined $group{as} || $group{as} ne $set{group}) {
+            %group  = %{ group_of($set{group}) };
+            %member = ();
+        }
+        %member = () if keys(%member) > 5000;
+
+        @messages  = ();
+        %of_server = ();
+        if ($sth = HLZ::query("SELECT id, game, serverId, event, seconds, display, message, conditions FROM hlstats_Ads_Messages WHERE enabled = 1 ORDER BY id")) {
+            while (my ($id, $game, $server, $event, $seconds, $display, $message, $conditions) = $sth->fetchrow_array) {
+                next unless $EVENT{$event} && defined $message && $message =~ /\S/;
+                my $if = conditions_of($conditions);
+                if (!$if) {
+                    say_once("the message $id is not shown: its conditions cannot be read ($conditions)");
+                    next;
+                }
+                $seconds = $EVERY_MIN if $event eq 'timer' && $seconds < $EVERY_MIN;
+                # (seconds with a minus are before an end: of a round, of a map. The end of a map is always before.)
+                $seconds = -(abs($seconds) || 60) if $event eq 'map_end';
+                $seconds = 0 if $seconds < 0 && $event ne 'map_end' && $event ne 'round_end';
+                push @messages, {
+                    id => $id, game => $game, server => $server + 0, event => $event, seconds => $seconds + 0,
+                    display => $DISPLAY{$display} ? $display : 'chat', text => bytes($message),
+                    if => $if, personal => scalar(grep { $PERSONAL{ $_->[0] } } @$if), nextmap => $message =~ /\{nextmap\}/ ? 1 : 0,
+                };
+            }
+            $sth->finish;
+        }
+
+        @checks   = ();
+        %asked_of = ();
+        if ($sth = HLZ::query("SELECT game, serverId, kind, value, action, seconds, message FROM hlstats_Ads_Checks ORDER BY id")) {
+            while (my ($game, $server, $kind, $value, $action, $seconds, $message) = $sth->fetchrow_array) {
+                next unless $KIND{$kind};
+                push @checks, {
+                    game => $game, server => $server + 0, kind => $kind, value => $value + 0, action => $action == 2 ? 2 : $action == 1 ? 1 : 0,
+                    seconds => $seconds < 5 ? 5 : $seconds > 600 ? 600 : $seconds + 0, text => bytes($message),
+                };
+            }
+            $sth->finish;
+        }
+        %games = ();
+        if ($sth = HLZ::query("SELECT code, name, realgame FROM hlstats_Games")) {
+            while (my ($code, $name, $real) = $sth->fetchrow_array) {
+                $games{$code} = { name => $name, realgame => $real };
+            }
+            $sth->finish;
+        }
+
+        # What Steam is asked for, and whether it can be
+        my $for_group = grep { $_->{kind} eq 'group' && $_->{action} } @checks;
+        my $for_hours = grep { $_->{kind} eq 'hours' && $_->{action} && $_->{value} } @checks;
+        $can_ask = 1;
+        if ($for_group || $for_hours) {
+            if ($set{key} eq '') {
+                $can_ask = 0;
+                problem(setup => "hours or the Steam group are asked and there is no Steam Web API key: Admin > Plugins > Advertisement on the website");
+            } elsif ($set{key} !~ /^[0-9A-Za-z]{20,64}\z/) {
+                $can_ask = 0;
+                problem(setup => "its Steam Web API key is not one: 32 letters and digits");
+            } elsif ($STEAM =~ /^https:/i && !HLZ::can_https()) {
+                $can_ask = 0;
+                problem(setup => "Steam cannot be asked: https needs the Perl module IO::Socket::SSL, which is not installed");
+            }
+        }
+        if ($can_ask && $for_group) {
+            if (!length $group{as}) {
+                problem(setup => "the Steam group is asked and none is given: Admin > Plugins > Advertisement on the website");
+            } elsif (!$group{url}) {
+                problem(setup => "the Steam group cannot be read ($group{as}): its address or its group ID, in Admin > Plugins > Advertisement");
+            } elsif ($group{missing}) {
+                problem(setup => "Steam knows no group \"$group{name}\": check its address in Admin > Plugins > Advertisement");
+            }
+        }
+
+        %last_chat = () if keys(%last_chat) > 1000;
+        if ($now >= $next_prune) {
+            $next_prune = $now + 86400;
+            HLZ::execute("DELETE FROM hlstats_Ads_Log WHERE eventTime < ?", $now - $LOG_DAYS * 86400);
+        }
+    }
+
+    HLZ::problem($problem{setup} || $problem{steam} || '');
+    return;
+}
+
+sub off
+{
+    HLZ::log("off: switched off on the website") if $on;
+    $on = 0;
+    $_->{gone} = 1 foreach values %seen;
+    (%seen, %asked_of, %of_server, %turn, %next_ping, %nextmap, %clock, @messages, @checks) = ();
+    return;
+}
+
+# A text of the database, as the daemon keeps the texts it sends to a game server: the bytes of its UTF-8
+sub bytes
+{
+    my ($text) = @_;
+    $text = '' unless defined $text;
+    utf8::encode($text) if utf8::is_utf8($text);
+    return $text;
+}
+
+
+#
+# void problem (string kind, string text)
+#
+# What keeps Steam from being asked: how the plugin is set up ("setup": looked at again at each refresh), or Steam
+# itself ("steam": until it answers again). Printed (not at each player), and told to the website at the next
+# refresh. With '': there is none of that kind any more.
+#
+
+sub problem
+{
+    my ($kind, $text) = @_;
+    $problem{$kind} = $text;
+    say_once($text) if length $text;
+    HLZ::problem($problem{setup} || $problem{steam} || '') if $on;
+    return;
+}
+
+# A line in the output of the daemon, not at each player and not at each minute
+sub say_once
+{
+    my ($text) = @_;
+    my $now = time();
+    return if ($problem_said{$text} || 0) > $now - $PROBLEM_EVERY;
+    $problem_said{$text} = $now;
+    HLZ::log($text);
+    return;
+}
+
+sub addr_of
+{
+    my ($server) = @_;
+    return "$server->{address}:$server->{port}";
+}
+
+
+##
+## The messages
+##
+
+#
+# hashref messages_of (object server)
+#
+# The messages of a server: the ones for every server, for its game and for itself. By event: join, death, map,
+# round_start, round_end => [messages], and timer => { seconds => [messages] }. The ones that are said before an
+# end: round_before and map_before => { seconds before => [messages] }. With nextmap: one of them has the next map
+# in it.
+#
+
+sub messages_of
+{
+    my ($server) = @_;
+    my $addr = addr_of($server);
+    return $of_server{$addr} ||= do {
+        my %by;
+        my ($game, $id) = (defined $server->{game} ? $server->{game} : '', $server->{id} || 0);
+        foreach my $m (@messages) {
+            next unless $m->{game} eq '' || ($m->{game} eq $game && (!$m->{server} || $m->{server} == $id));
+            $by{nextmap} = 1 if $m->{nextmap};
+            if ($m->{event} eq 'timer') {
+                push @{ $by{timer}{ $m->{seconds} } }, $m;
+            } elsif ($m->{seconds} < 0) {
+                push @{ $by{ $m->{event} eq 'map_end' ? 'map_before' : 'round_before' }{ -$m->{seconds} } }, $m;
+            } else {
+                push @{ $by{ $m->{event} } }, $m;
+            }
+        }
+        \%by;
+    };
+}
+
+
+#
+# arrayref conditions_of (string conditions)
+#
+# The conditions of a message, as the website keeps them ("activity < 30 and rank <= 100"), to look at: a list of
+# [what, how, value]. undef when one of them cannot be read: the message is not shown then.
+#
+
+sub conditions_of
+{
+    my ($text) = @_;
+    my @list;
+    foreach my $one (split /\s+and\s+/i, defined $text ? $text : '') {
+        next unless $one =~ /\S/;
+        $one =~ /^\s*(not\s+)?([a-z]+)\s*(?:(>=|<=|!=|=|>|<)\s*(\S+))?\s*\z/i or return undef;
+        my ($not, $field, $op, $value) = ($1 ? 1 : 0, lc $2, $3, $4);
+        my $kind = $FIELD{$field} or return undef;
+        if ($kind eq 'flag') {
+            return undef if defined $op;
+            push @list, [$field, $not ? 'not' : 'is'];
+            next;
+        }
+        return undef if $not || !defined $op;
+        if ($kind eq 'number') {
+            return undef unless $value =~ /^-?\d{1,9}\z/;
+        } elsif ($kind eq 'date') {
+            # (year-month-day, or month-day: that day every year)
+            return undef unless $value =~ /^(?:\d{4}-)?\d\d-\d\d\z/;
+        } else {
+            return undef unless ($op eq '=' || $op eq '!=') && $value =~ /^[\w.*-]+(?:,[\w.*-]+)*\z/;
+            # (each value as what it is compared with: "de_*" is any map that starts with de_)
+            $value = [ map { my $v = quotemeta lc $_; $v =~ s/\\\*/.*/g; qr/^$v\z/ } split /,/, $value ];
+        }
+        push @list, [$field, $op, $value];
+    }
+    return \@list;
+}
+
+
+#
+# bool fits (hashref message, hashref facts)
+#
+# Whether all the conditions of a message are true, with what is known now: of the server, and of the player when
+# the message is for one. A fact can be code that finds it out when a condition asks. A condition about what is not
+# known (a player, for a message to everybody) is not true.
+#
+
+sub fits
+{
+    my ($m, $fact) = @_;
+    foreach my $condition (@{ $m->{if} }) {
+        my ($field, $op, $value) = @$condition;
+        my $have = $fact->{$field};
+        $have = $fact->{$field} = $have->() if ref $have eq 'CODE';
+        return 0 unless defined $have;
+        my $kind = $FIELD{$field};
+        if ($kind eq 'flag') {
+            return 0 unless $op eq 'not' ? !$have : $have;
+        } elsif ($kind eq 'list') {
+            my $among = grep { lc($have) =~ $_ } @$value;
+            return 0 unless $op eq '=' ? $among : !$among;
+        } else {
+            my $cmp = $kind eq 'date' ? (length $value == 5 ? substr($have, 5) : $have) cmp $value : $have <=> $value;
+            return 0 unless $op eq '>=' ? $cmp >= 0 : $op eq '<=' ? $cmp <= 0 : $op eq '>' ? $cmp > 0 : $op eq '<' ? $cmp < 0
+                          : $op eq '='  ? $cmp == 0 : $cmp != 0;
+        }
+    }
+    return 1;
+}
+
+# One of the messages that fit: one with a condition about the player when there is one, at random among several
+sub choose
+{
+    my ($list, $fact) = @_;
+    my @fit      = grep { fits($_, $fact) } @$list;
+    my @personal = grep { $_->{personal} } @fit;
+    @fit = @personal if @personal;
+    return @fit ? $fit[ $RANDOM->(scalar @fit) ] : undef;
+}
+
+# What is known of a server now, for the conditions of its messages
+sub server_facts
+{
+    my ($server) = @_;
+    my @now = localtime(time());
+    return {
+        players => scalar(grep { !$_->{is_bot} } HLZ::players($server)),
+        map     => defined $server->{map} ? $server->{map} : '',
+        hour    => $now[2],
+        weekday => (qw(sun mon tue wed thu fri sat))[ $now[6] ],
+        date    => POSIX::strftime('%Y-%m-%d', @now),
+    };
+}
+
+#
+# (hashref facts, hashref words) player_facts (hashref player, object player, object server)
+#
+# What is known of a player, for the conditions of the messages that are told to him and for their words: what
+# HLstatsZ knew of him when he came (his last visit, his first day, his activity...), and what the daemon has of him.
+#
+
+sub player_facts
+{
+    my ($w, $player, $server) = @_;
+
+    my $now   = time();
+    my $new   = !$w->{last} || ($w->{created} && $now - $w->{created} < 900) ? 1 : 0;
+    my $days  = $w->{last} ? int(($now - $w->{last}) / 86400) : 0;
+    my @first = localtime($w->{created} || $now);
+    my @today = localtime($now);
+    my $years = $today[5] - $first[5];
+    $years-- if $years > 0 && ($today[4] < $first[4] || ($today[4] == $first[4] && $today[3] < $first[3]));
+    my $rank  = ($player->{session_start_pos} || 0) > 0 ? $player->{session_start_pos} : 0;
+    my %fact  = (
+        %{ server_facts($server) },
+        new         => $new,
+        days        => $days,
+        activity    => !defined $w->{activity} ? 100 : $w->{activity} < 0 ? 0 : $w->{activity} + 0,
+        anniversary => $years >= 1 && $first[4] == $today[4] && $first[3] == $today[3] ? 1 : 0,
+        years       => $years < 0 ? 0 : $years,
+        change      => ($w->{change} || 0) + 0,
+        rank        => $rank || 999999999,
+        points      => ($player->{skill} || 0) + 0,
+        kills       => ($player->{total_kills} || 0) + 0,
+        hours       => int(($w->{seconds} || 0) / 3600),
+        country     => defined $w->{flag} && length $w->{flag} ? $w->{flag} : (defined $player->{flag} ? $player->{flag} : ''),
+    );
+    my %word = (
+        name => $player->{name}, rank => $rank || '-', country => defined $w->{country} ? $w->{country} : '',
+        change => sprintf('%+d', $fact{change}), since => POSIX::strftime('%Y-%m-%d', @first), steamid => $w->{id64},
+        ping => ($player->{ping} || 0) + 0,
+        map { $_ => $fact{$_} } qw(points kills activity days years hours),
+    );
+    return (\%fact, \%word);
+}
+
+
+#
+# hashref words_of (object server)
+#
+# The words any message can have, with what they are on a server now.
+#
+
+sub words_of
+{
+    my ($server) = @_;
+    my @now  = localtime(time());
+    my $next = $nextmap{ addr_of($server) };
+    return {
+        hostname  => $server->{name},
+        map       => $server->{map},
+        nextmap   => $next ? $next->{map} : '',
+        players   => scalar(grep { !$_->{is_bot} } HLZ::players($server)),
+        address   => defined $server->{publicaddress} && length $server->{publicaddress} ? $server->{publicaddress} : addr_of($server),
+        url       => $server->{hlstats_url},
+        community => defined $group{url} ? $group{url} : '',
+        date      => POSIX::strftime('%Y-%m-%d', @now),
+        time      => POSIX::strftime('%H:%M', @now),
+    };
+}
+
+
+#
+# void say_to (object target, object server, hashref message, hashref words)
+#
+# Shows a message to a player or to everybody on a server (target), where it is to be shown, with its words filled
+# in: the ones of any message, and the ones given. Not one with the next map in it while that is not known.
+#
+
+sub say_to
+{
+    my ($target, $server, $m, $words) = @_;
+
+    my %word = (%{ words_of($server) }, %$words);
+    return if $m->{nextmap} && !length $word{nextmap};
+    my $text = fill($m->{text}, \%word);
+
+    # Counter-Strike 2: its game plugin leaves out a line of chat that is the same as the one before. A message that
+    # comes again, with nothing said in between, is the same but for a colour at its end that changes nothing.
+    if ($m->{display} eq 'chat' && defined $server->{realgame} && $server->{realgame} eq 'cs2') {
+        my $who = addr_of($server) . ($target == $server ? '' : "/$target->{uniqueid}");
+        $text .= '{default}' if defined $last_chat{$who} && $last_chat{$who} eq $text;
+        $last_chat{$who} = $text;
+    }
+    HLZ::show($target, $m->{display}, $text, $MENU_SECONDS);
+    return;
+}
+
+# A text with its words filled in. A value cannot bring a colour or a new line of its own (a player's name).
+sub fill
+{
+    my ($text, $word) = @_;
+    $text =~ s{\{([a-z]{3,10})\}}{
+        if (exists $word->{$1}) {
+            my $value = bytes($word->{$1});
+            $value =~ tr/{}<>/()()/;
+            $value;
+        } else {
+            "{$1}";
+        }
+    }ge;
+    return $text;
+}
+
+# Does it now, or some seconds later
+sub later
+{
+    my ($seconds, $code) = @_;
+    return $code->() unless $seconds > 0;
+    HLZ::after($seconds => $code);
+    return;
+}
+
+# The hook kill: the one who died is told
+sub player_died
+{
+    my ($e) = @_;
+    return unless $on;
+    my ($server, $victim) = ($e->{server}, $e->{victim});
+    return unless $server && $victim && !$victim->{is_bot} && defined $victim->{uniqueid};
+    my $list = messages_of($server)->{death} or return;
+
+    my ($addr, $uniqueid) = ($e->{addr}, $victim->{uniqueid});
+    my $w = $seen{"$addr/$uniqueid"};
+    my ($fact, $word) = $w ? player_facts($w, $victim, $server) : (server_facts($server), { name => $victim->{name} });
+    my $m = choose($list, $fact) or return;
+    my %words = (
+        %$word, victim => $victim->{name}, killer => $e->{killer} ? $e->{killer}{name} : '',
+        weapon => $e->{weapon}, headshot => $e->{headshot} ? 'yes' : 'no',
+    );
+    later($m->{seconds}, sub {
+        my $server = HLZ::server($addr) or return;
+        my $player = HLZ::player($server, $uniqueid) or return;
+        say_to($player, $server, $m, \%words);
+    });
+    return;
+}
+
+# The hook map_change: a map starts. Its pings mean nothing while a server loads one, its next map is another, and
+# so are its clock and maybe the time of its rounds.
+sub map_changed
+{
+    my ($e) = @_;
+    return unless $on && $e->{server};
+    my $addr = $e->{addr};
+    $clock{$addr} = { round => ($clock{$addr} ? $clock{$addr}{round} || 0 : 0) + 1, map_start => time(), ask_at => time() + $NEXTMAP_AFTER_MAP };
+    if ($e->{stage} eq 'loading') {
+        $next_ping{$addr} = time() + $PING_AFTER_MAP;
+        $nextmap{$addr}   = { map => '', at => time() + $NEXTMAP_AFTER_MAP } if $nextmap{$addr};
+        delete @$_{qw(ping_since ping_told)} foreach grep { $_->{addr} eq $addr } values %seen;
+        return;
+    }
+    to_everybody($e, 'map');
+    return;
+}
+
+# The hook world_action: a round starts, a round ends; a match starts, or the game is restarted (the clock of the map
+# starts again)
+sub world_action
+{
+    my ($e) = @_;
+    return unless $on && $e->{server} && defined $e->{action};
+    my $c = $clock{ $e->{addr} } ||= {};
+    if ($e->{action} =~ /^(?:Match_Start|Game_Commencing|Restart_Round_)/) {
+        @$c{qw(map_start said)} = (time(), {});
+    } elsif ($e->{action} eq 'Round_Start') {
+        $c->{round}++;
+        before_round_end($e->{server}, $e->{addr});
+        to_everybody($e, 'round_start');
+    } elsif ($e->{action} =~ /^Round_(?:End|Win)\z/) {
+        $c->{round}++;    # (what was to be said before its end is not: it is over)
+        to_everybody($e, 'round_end');
+    }
+    return;
+}
+
+sub to_everybody
+{
+    my ($e, $event) = @_;
+    my $list = messages_of($e->{server})->{$event} or return;
+    my $m    = choose($list, server_facts($e->{server})) or return;
+    my $addr = $e->{addr};
+    later($m->{seconds}, sub {
+        my $server = HLZ::server($addr) or return;
+        say_to($server, $server, $m, {});
+    });
+    return;
+}
+
+# Every few seconds: the timed messages of each server that has somebody to read them
+sub timed
+{
+    my ($now) = @_;
+    foreach my $server (HLZ::servers()) {
+        my $timed = messages_of($server)->{timer} or next;
+        my $addr  = addr_of($server);
+        my $fact  = server_facts($server);
+        if (!$fact->{players}) {
+            delete $turn{$addr};
+            next;
+        }
+        foreach my $seconds (keys %$timed) {
+            # The messages whose conditions are met take turns: so many of them every so many seconds is one of
+            # them every seconds / how many
+            my @fit  = grep { fits($_, $fact) } @{ $timed->{$seconds} } or next;
+            my $turn = int($now * @fit / $seconds);
+            my $was  = $turn{$addr}{$seconds};
+            $turn{$addr}{$seconds} = [scalar(@fit), $turn];
+            # (the first time, and when there are more or fewer of them than before: their turns start now)
+            next if !$was || $was->[0] != @fit || $was->[1] == $turn;
+            say_to($server, $server, $fit[ $turn % @fit ], {});
+        }
+    }
+    return;
+}
+
+
+#
+# void nextmaps (int now)
+#
+# Every few seconds: the next map of each server that has a message with it and somebody to read it, asked of the
+# game server once a minute without waiting for the answer. It is in a cvar: sm_nextmap (SourceMod), amx_nextmap
+# (AMX Mod X), nextlevel elsewhere. A game server that does not say leaves it unknown.
+#
+
+sub nextmaps
+{
+    my ($now) = @_;
+    foreach my $server (HLZ::servers()) {
+        next unless messages_of($server)->{nextmap};
+        my $addr = addr_of($server);
+        my $next = $nextmap{$addr} ||= { map => '', at => 0 };
+        next if $next->{at} > $now || !grep { !$_->{is_bot} } HLZ::players($server);
+        $next->{at} = $now + $NEXTMAP_EVERY;
+
+        my $mod = defined $server->{mod} ? $server->{mod} : '';
+        cvar($server, ($mod eq 'SOURCEMOD' ? 'sm_nextmap' : $mod eq 'AMXX' ? 'amx_nextmap' : 'nextlevel') => sub {
+            my ($server, $map) = @_;
+            my $next = $nextmap{$addr} or return;
+            $map = '' unless defined $map;
+            $map =~ s/^.*[\\\/]//;    # (a map of the workshop: workshop/123/de_name)
+            $next->{map} = $map =~ /^[\w.\-]{1,64}\z/ ? $map : '';
+            # (it did not say: a server that loads a map answers nothing. Asked again sooner.)
+            $next->{at} = time() + $NEXTMAP_RETRY if !length $next->{map} && $next->{at} > time() + $NEXTMAP_RETRY;
+        });
+    }
+    return;
+}
+
+
+#
+# bool cvar (object server, string name, code callback)
+#
+# Asks a game server for the value of a cvar, without waiting for the answer. The callback is called with the server
+# and the value: undef when the game server did not say. Each engine writes it its way: "sm_nextmap" = "de_dust2",
+# "amx_nextmap" is "de_dust2", mp_timelimit = 30.
+#
+
+sub cvar
+{
+    my ($server, $name, $code) = @_;
+    return HLZ::ask($server, $name => sub {
+        my ($server, $answer) = @_;
+        $code->($server, defined $answer && $answer =~ /"?\Q$name\E"?\s*(?:=|is)\s*"?([^"\s]*)/i ? $1 : undef);
+    });
+}
+
+
+##
+## Before a round or a map ends
+##
+
+#
+# void before_round_end (object server, string addr)
+#
+# A round starts: what is said some seconds before its end is said when its time, as the game server gave it, is
+# that close to running out, unless the round is over by then. Nothing while the time of a round is not known.
+#
+
+sub before_round_end
+{
+    my ($server, $addr) = @_;
+    my $before = messages_of($server)->{round_before} or return;
+    my $c      = $clock{$addr};
+    my $length = $c->{roundtime} or return;
+    my $round  = $c->{round};
+    foreach my $lead (keys %$before) {
+        next if $lead >= $length;
+        HLZ::after($length - $lead => sub {
+            return unless $on && $clock{$addr} && ($clock{$addr}{round} || 0) == $round;
+            my $server = HLZ::server($addr) or return;
+            my $list   = messages_of($server)->{round_before} or return;
+            my $m      = choose($list->{$lead} || [], server_facts($server)) or return;
+            say_to($server, $server, $m, {});
+        });
+    }
+    return;
+}
+
+
+#
+# void clocks (int now)
+#
+# Every few seconds, for each server that has something to say before an end and somebody to read it: what is said
+# before the end of its map, when its time limit is that close; and once a minute the game server is asked for that
+# time limit (mp_timelimit, in minutes) and for the time of its rounds.
+#
+
+sub clocks
+{
+    my ($now) = @_;
+    foreach my $server (HLZ::servers()) {
+        my $mine = messages_of($server);
+        next unless $mine->{map_before} || $mine->{round_before};
+        next unless grep { !$_->{is_bot} } HLZ::players($server);
+        my $addr = addr_of($server);
+        my $c    = $clock{$addr} ||= {};
+
+        if ($mine->{map_before} && $c->{map_start} && $c->{timelimit}) {
+            my $end = $c->{map_start} + $c->{timelimit};
+            foreach my $lead (keys %{ $mine->{map_before} }) {
+                next if $c->{said}{$lead} || $now < $end - $lead;
+                $c->{said}{$lead} = 1;
+                next if $now >= $end;    # (too late: its time is up)
+                my $m = choose($mine->{map_before}{$lead}, server_facts($server)) or next;
+                say_to($server, $server, $m, {});
+            }
+        }
+
+        next if ($c->{ask_at} || 0) > $now;
+        $c->{ask_at} = $now + $CLOCK_EVERY;
+        if ($mine->{map_before}) {
+            cvar($server, 'mp_timelimit' => sub {
+                my ($server, $minutes) = @_;
+                my $c = $clock{$addr} or return;
+                return unless defined $minutes && $minutes =~ /^\d+(?:\.\d+)?\z/;
+                my $limit = int($minutes * 60);
+                # (another limit than before: the map was extended, and what was said before its end is said again)
+                $c->{said} = {} if ($c->{timelimit} || 0) != $limit;
+                $c->{timelimit} = $limit;
+            });
+        }
+        ask_roundtime($addr, roundtime_cvars($server)) if $mine->{round_before};
+    }
+    return;
+}
+
+# The cvars the time of a round is in, the first that is not 0: for the games that have one (Counter-Strike)
+sub roundtime_cvars
+{
+    my ($server) = @_;
+    my $game = defined $server->{realgame} ? $server->{realgame} : '';
+    return ('mp_roundtime') if $game eq 'cstrike' || $game eq 'css';
+    return () unless $game eq 'csgo' || $game eq 'cs2';
+    (my $map = defined $server->{map} ? $server->{map} : '') =~ s/^.*[\\\/]//;
+    return (($map =~ /^de_/i ? 'mp_roundtime_defuse' : $map =~ /^cs_/i ? 'mp_roundtime_hostage' : ()), 'mp_roundtime');
+}
+
+# Asks a game server for the time of its rounds (in minutes): the first of these cvars, then the next when it is 0
+sub ask_roundtime
+{
+    my ($addr, @cvars) = @_;
+    my $server = HLZ::server($addr) or return;
+    my $name   = shift @cvars;
+    return unless defined $name;
+    cvar($server, $name => sub {
+        my ($server, $minutes) = @_;
+        my $c = $clock{$addr} or return;
+        if (defined $minutes && $minutes =~ /^\d+(?:\.\d+)?\z/ && $minutes > 0) {
+            $c->{roundtime} = int($minutes * 60 + 0.5);
+        } else {
+            ask_roundtime($addr, @cvars);
+        }
+    });
+    return;
+}
+
+
+##
+## A player comes: what is asked of him, and his welcome
+####
+## A player comes: what is asked of him, and his welcome
+##
+
+#
+# hashref asked_on (object server)
+#
+# What is asked on a server, by kind: hours, group, hidden, ping => the line that asks it. Of several lines of a
+# kind, the one of the server, else the one of its game, else the one of every server (the last one written, of two
+# that are as close). A line that does nothing (its result, or 0 hours, 0 of ping) asks nothing: that is how a
+# server asks less than its game. With appid: the Steam app the hours are counted in (0 when it is not known).
+#
+
+sub asked_on
+{
+    my ($server) = @_;
+    return $asked_of{ addr_of($server) } ||= do {
+        my ($game, $id) = (defined $server->{game} ? $server->{game} : '', $server->{id} || 0);
+        my (%close, %asked);
+        foreach my $c (@checks) {
+            my $close = $c->{server} ? ($c->{server} == $id ? 3 : 0) : length $c->{game} ? ($c->{game} eq $game ? 2 : 0) : 1;
+            next if !$close || $close < ($close{ $c->{kind} } || 0);
+            $close{ $c->{kind} } = $close;
+            $asked{ $c->{kind} } = $c;
+        }
+        delete $asked{$_} foreach grep { !$asked{$_}{action} } keys %asked;
+        delete $asked{$_} foreach grep { $asked{$_} && !$asked{$_}{value} } qw(hours ping);
+        delete $asked{hidden} unless $asked{hours} || $asked{group};
+        if ($asked{hours}) {
+            my $real = $games{$game} && defined $games{$game}{realgame} ? $games{$game}{realgame} : '';
+            $asked{appid} = $APPID{$game} || $APPID{$real} || 0;
+        }
+        \%asked;
+    };
+}
+
+
+#
+# hashref group_of (string text)
+#
+# The Steam group of the site, from what the admin wrote: its address (https://steamcommunity.com/groups/name, or
+# .../gid/number), its name in that address, or its number (its group ID, the short one or the long one of its
+# address). With url: its address; with id and id64: its number both ways, when it was given (Steam is asked for
+# the number of a name: find_group). Without url: it could not be read.
+#
+
+sub group_of
+{
+    my ($text) = @_;
+    my %g = (as => defined $text ? $text : '');
+    if ($g{as} =~ m{^(?:https?://steamcommunity\.com/gid/)?(\d{1,20})/?\z}i) {
+        group_number(\%g, $1);
+        $g{url} = "https://steamcommunity.com/gid/$g{id64}";
+    } elsif ($g{as} =~ m{^(?:https?://steamcommunity\.com/groups/)?([A-Za-z0-9_-]{2,64})/?\z}i) {
+        @g{qw(name url)} = ($1, "https://steamcommunity.com/groups/$1");
+    }
+    return \%g;
+}
+
+# The number of a group both ways: the one of the Web API (id), and the one of its address (id64)
+sub group_number
+{
+    my ($g, $number) = @_;
+    require Math::BigInt;    # (18 digits: more than a number of a 32-bit Perl holds)
+    my $base = Math::BigInt->new($GROUP_BASE);
+    my $id   = Math::BigInt->new($number);
+    $id->bsub($base) if $id->bcmp($base) >= 0;
+    @$g{qw(id id64)} = ($id->bstr(), $id->copy->badd($base)->bstr());
+    return;
+}
+
+
+#
+# void find_group ()
+#
+# Asks Steam for the number of the group, when the admin gave its address: once, and again a while later when Steam
+# did not say. A name Steam does not know is told to the admin at the next refresh.
+#
+
+sub find_group
+{
+    my $now = time();
+    return if !$can_ask || $now < $quiet_until || $now < ($group{ask_at} || 0);
+
+    my $as   = $group{as};
+    my $sent = HLZ::http_get("$STEAM/ISteamUser/ResolveVanityURL/v1/?key=$set{key}&vanityurl=$group{name}&url_type=2&format=json" => sub {
+        my ($res) = @_;
+        return unless defined $group{as} && $group{as} eq $as && !$group{id};    # (the admin gave another meanwhile)
+        return if steam_failed($res);
+        my $data     = HLZ::json_decode($res->{body});
+        my $response = ref $data eq 'HASH' && ref $data->{response} eq 'HASH' ? $data->{response} : {};
+        if (defined $response->{steamid} && $response->{steamid} =~ /^\d{1,20}\z/) {
+            group_number(\%group, $response->{steamid});
+            delete $group{missing};
+            problem(steam => '');
+        } else {
+            # (asked again later: the group may be made meanwhile)
+            $group{missing} = 1;
+            $group{ask_at}  = time() + $QUIET_REFUSED;
+            say_once("Steam knows no group \"$group{name}\": check its address in Admin > Plugins > Advertisement");
+        }
+    }, $STEAM_SECONDS);
+    # (not sent: too many answers are waited for. In a moment, then.)
+    $group{ask_at} = $now + ($sent ? $QUIET : $TICK) unless ($group{ask_at} || 0) > $now;
+    return;
+}
+
+
+#
+# bool steam_failed (hashref answer)
+#
+# Whether Steam did not answer, or refused. It is then left alone for a while, and the admin is told.
+#
+
+sub steam_failed
+{
+    my ($res) = @_;
+    return 0 if $res->{ok};
+    my $refused = $res->{status} == 401 || $res->{status} == 403;
+    $quiet_until = time() + ($refused || $res->{status} == 429 ? $QUIET_REFUSED : $QUIET);
+    problem(steam => $refused               ? "Steam refuses the Web API key ($res->{status}): check it in Admin > Plugins > Advertisement"
+                   : $res->{status} == 429  ? "Steam says it is asked too much (429): the players are let in meanwhile"
+                   :                          "Steam does not answer ($res->{error}): the players are let in meanwhile");
+    return 1;
+}
+
+sub has_team
+{
+    my ($team) = @_;
+    return defined $team && $team ne '' && $team ne 'Unassigned' ? 1 : 0;
+}
+
+# The player on his server, when he is still there
+sub whois
+{
+    my ($w) = @_;
+    my $server = HLZ::server($w->{addr}) or return;
+    my $player = HLZ::player($server, $w->{uniqueid}) or return;
+    return ($server, $player);
+}
+
+
+#
+# void player_seen (hash event)
+#
+# The hooks player_connect, player_enter and player_team: a player comes, or joins a team. The first time he is
+# seen on a server, what is asked there is asked of him; when he has joined a team, what was found is done, or he is
+# welcomed.
+#
+
+sub player_seen
+{
+    my ($e) = @_;
+    return unless $on && !HLZ::importing();
+    my ($server, $player) = ($e->{server}, $e->{player});
+    return unless $server && $player && !$player->{is_bot} && defined $player->{uniqueid};
+
+    my $key = "$e->{addr}/$player->{uniqueid}";
+    my $w   = $seen{$key} ||= start($server, $player, $e->{addr});
+    $w->{team} = 1 if $e->{event} eq 'player_team' && has_team($e->{team});
+    step($w);
+    return;
+}
+
+sub player_left
+{
+    my ($e) = @_;
+    my $player = $e->{player} or return;
+    my $w = delete $seen{ ($e->{addr} // '') . "/" . ($player->{uniqueid} // '') } or return;
+    $w->{gone} = 1;
+    return;
+}
+
+# The hooks server_down and config_reload: the daemon lets go of a server, or of all of them, with their players
+sub server_gone
+{
+    my ($e) = @_;
+    my $addr = $e->{event} eq 'server_down' ? ($e->{addr} // '') : undef;
+    foreach my $key (keys %seen) {
+        next if defined $addr && $seen{$key}{addr} ne $addr;
+        $seen{$key}{gone} = 1;
+        delete $seen{$key};
+    }
+    if (defined $addr) {
+        delete $_->{$addr} foreach \%of_server, \%asked_of, \%turn, \%next_ping, \%nextmap, \%clock;
+    } else {
+        (%of_server, %asked_of, %turn, %next_ping, %nextmap, %clock) = ();
+    }
+    return;
+}
+
+
+#
+# hashref start (object server, object player, string addr)
+#
+# A player who was not seen on this server yet: what is known of him, what is asked of him here (line), and what
+# Steam is to be asked of him (todo): his hours, unless he is remembered with them, then the group, unless he is
+# remembered in it. Nothing for a bot, an admin of the server and a player the admin listed.
+#
+
+sub start
+{
+    my ($server, $player, $addr) = @_;
+
+    my $w = {
+        addr => $addr, uniqueid => $player->{uniqueid}, name => $player->{name}, since => time(), game => $server->{game},
+        team => has_team($player->{team}), server_id => $server->{id} || 0, player_id => $player->{playerid} || 0,
+        id64 => HLZ::steamid64($player), line => {}, todo => [], found => {},
+    };
+
+    # What HLstatsZ knows of him, before this visit is written over it: for his welcome, and what he is told when he dies
+    my $mine = messages_of($server);
+    if ($mine->{join} || $mine->{death}) {
+        my $sth = $w->{player_id} ? HLZ::query("SELECT last_event, createdate, country, flag, activity, last_skill_change, connection_time FROM hlstats_Players WHERE playerId = ?", $w->{player_id}) : undef;
+        @$w{qw(last created country flag activity change seconds)} = $sth->fetchrow_array if $sth;
+        $sth->finish if $sth;
+    }
+    $w->{greeted} = 1 unless $mine->{join};
+
+    my $asked = asked_on($server);
+    if (!%$asked || HLZ::is_admin($player) || ($w->{id64} ne '' && exempt($w->{id64}))) {
+        @$w{qw(settled done)} = (1, 1);
+        return $w;
+    }
+    $w->{line} = $asked;
+
+    # His hours: what Steam said of him the last time, or Steam is asked
+    if ($asked->{hours} && $w->{id64} ne '' && !regular($player)) {
+        if (!$asked->{appid}) {
+            problem(setup => "no Steam app is known for the game \"$server->{game}\": its hours cannot be asked");
+        } else {
+            @$w{qw(need appid)} = ($asked->{hours}{value}, $asked->{appid});
+            my $sth = HLZ::query("SELECT hours, state, UNIX_TIMESTAMP() - checkedAt FROM hlstats_Ads_Steam WHERE steamId = ? AND appId = ?", $w->{id64}, $w->{appid});
+            my ($hours, $state, $age) = $sth ? $sth->fetchrow_array : ();
+            $sth->finish if $sth;
+            if (defined $state && $state == 1 && $hours >= $w->{need}) {
+                $w->{found}{hours} = 'pass';
+            } elsif (defined $state && $state == 1 && $age < $RECHECK) {
+                @$w{qw(hours)} = ($hours);
+                $w->{found}{hours} = 'low';
+            } elsif (defined $state && $state == 2 && $age < $RECHECK_PRIVATE) {
+                $w->{found}{hours} = 'hidden';
+            } else {
+                push @{ $w->{todo} }, 'hours';
+            }
+        }
+    }
+    # The group, when Steam can be asked which one it is
+    if ($asked->{group} && $w->{id64} ne '' && $group{url} && !$group{missing}) {
+        if (($member{ $w->{id64} } || 0) > time() - $MEMBER_SECONDS) {
+            $w->{found}{group} = 'in';
+        } else {
+            push @{ $w->{todo} }, 'group';
+        }
+    }
+    next_question($w);
+    return $w;
+}
+
+sub exempt
+{
+    my ($id64) = @_;
+    my $sth = HLZ::query("SELECT 1 FROM hlstats_Ads_Exempt WHERE steamId = ?", $id64) or return 0;
+    my ($listed) = $sth->fetchrow_array;
+    $sth->finish;
+    return $listed ? 1 : 0;
+}
+
+sub regular
+{
+    my ($player) = @_;
+    return 0 unless $set{exempt_hours} && $player->{playerid};
+    my $sth = HLZ::query("SELECT connection_time FROM hlstats_Players WHERE playerId = ?", $player->{playerid}) or return 0;
+    my ($seconds) = $sth->fetchrow_array;
+    $sth->finish;
+    return defined $seconds && $seconds >= $set{exempt_hours} * 3600 ? 1 : 0;
+}
+
+
+#
+# (string why, hashref line) fails (hashref player)
+#
+# What a player does not have, with what was found of him so far, and the line that asks it: too few hours
+# ("hours"), hours or groups that Steam does not show on a server with a line for that ("hidden"), not in the group
+# ("group"). Nothing when he has it all, or what he lacks has no line.
+#
+
+sub fails
+{
+    my ($w) = @_;
+    my ($found, $line) = ($w->{found}, $w->{line});
+    return ('hours', $line->{hours}) if ($found->{hours} || '') eq 'low';
+    return ('hidden', $line->{hidden}) if $line->{hidden} && grep { ($found->{$_} || '') eq 'hidden' } qw(hours group);
+    return ('group', $line->{group}) if ($found->{group} || '') eq 'out';
+    return;
+}
+
+# Steam is asked what is next for a player. Nothing more when he already lacks something: all is settled then.
+sub next_question
+{
+    my ($w) = @_;
+    @{ $w->{todo} } = () if fails($w);
+    return ask($w, 0) if @{ $w->{todo} };
+    $w->{settled} = 1;
+    return;
+}
+
+
+#
+# void ask (hashref player, bool all)
+#
+# Asks Steam what is next for a player: his hours in the game of the server, or his groups. all, for his hours: for
+# all his games, not this one alone: the second time, when the first answer had nothing. An answer with other games
+# and not this one is a player who never played it; an answer with nothing again is one whose hours are not shown.
+#
+
+sub ask
+{
+    my ($w, $all) = @_;
+
+    # No key to ask with: the page of the plugin says so, and everybody plays
+    if (!$can_ask) {
+        @{ $w->{todo} } = ();
+        $w->{settled} = 1;
+        return;
+    }
+    # Steam just failed or refused: it is left alone for a while
+    return verdict($w, 'unknown') if time() < $quiet_until;
+
+    my $sent = 0;
+    if ($w->{todo}[0] eq 'hours') {
+        my $url = "$STEAM/IPlayerService/GetOwnedGames/v1/?key=$set{key}&steamid=$w->{id64}&include_played_free_games=1&format=json"
+                . ($all ? '' : "&appids_filter%5B0%5D=$w->{appid}");
+        $sent = HLZ::http_get($url => sub { answer($w, $all, @_) }, $STEAM_SECONDS);
+    } elsif ($group{id}) {
+        $sent = HLZ::http_get("$STEAM/ISteamUser/GetUserGroupList/v1/?key=$set{key}&steamid=$w->{id64}&format=json" => sub { group_answer($w, @_) }, $STEAM_SECONDS);
+    }
+    if ($sent) {
+        $w->{asked} = time();
+        return;
+    }
+    # Not sent: too many answers are waited for (a full server that comes in at once), or the number of the group is
+    # still asked for. Tried again in a moment.
+    return verdict($w, 'unknown') if ++$w->{busy} > $BUSY_TRIES;
+    @$w{qw(ask_at ask_all)} = (time() + $TICK, $all);
+    return;
+}
+
+# The answer of Steam about the hours of a player
+sub answer
+{
+    my ($w, $all, $res) = @_;
+    return if $w->{gone} || ($w->{todo}[0] || '') ne 'hours';
+
+    return verdict($w, 'unknown') if steam_failed($res);
+    my $data     = HLZ::json_decode($res->{body});
+    my $response = ref $data eq 'HASH' ? $data->{response} : undef;
+    if (ref $response ne 'HASH') {
+        $quiet_until = time() + $QUIET;
+        problem(steam => "Steam answers something that cannot be read: the players are let in meanwhile");
+        return verdict($w, 'unknown');
+    }
+    problem(steam => '');
+
+    my ($game) = grep { ref $_ eq 'HASH' && defined $_->{appid} && $_->{appid} == $w->{appid} }
+                 @{ ref $response->{games} eq 'ARRAY' ? $response->{games} : [] };
+    if ($game) {
+        return verdict($w, 'known', int(($game->{playtime_forever} || 0) / 60));
+    }
+    # His games are shown, and this one is not among them: he never played it
+    return verdict($w, 'known', 0) if exists $response->{game_count};
+    # Nothing at all: asked once more, then his hours are not shown
+    return verdict($w, 'hidden') if $all;
+    delete $w->{asked};
+    @$w{qw(ask_at ask_all)} = (time() + $CONFIRM_AFTER, 1);
+    return;
+}
+
+# The answer of Steam about the groups of a player. It says them for a public profile only: for another one it
+# answers that it did not succeed (and that is not the key being refused, which is not said that way).
+sub group_answer
+{
+    my ($w, $res) = @_;
+    return if $w->{gone} || ($w->{todo}[0] || '') ne 'group';
+
+    my $data     = HLZ::json_decode($res->{body});
+    my $response = ref $data eq 'HASH' && ref $data->{response} eq 'HASH' ? $data->{response} : undef;
+    if (!$response) {
+        if (!steam_failed($res)) {
+            $quiet_until = time() + $QUIET;
+            problem(steam => "Steam answers something that cannot be read: the players are let in meanwhile");
+        }
+        return verdict($w, 'unknown');
+    }
+    problem(steam => '');
+    return verdict($w, 'hidden') unless $response->{success} && ref $response->{groups} eq 'ARRAY';
+    my $in = grep { ref $_ eq 'HASH' && defined $_->{gid} && ($_->{gid} eq $group{id} || $_->{gid} eq $group{id64}) } @{ $response->{groups} };
+    return verdict($w, $in ? 'in' : 'out');
+}
+
+
+#
+# void verdict (hashref player, string what[, int hours])
+#
+# What Steam said to the question that was asked of a player. About his hours: "known" with his hours, "hidden"
+# (Steam does not show them). About the group: "in", "out", "hidden" (Steam does not show his groups). Or "unknown":
+# Steam could not be asked, he is let in and nothing more is asked. What Steam said is remembered, and the next
+# question is asked.
+#
+
+sub verdict
+{
+    my ($w, $what, $hours) = @_;
+    my $kind = shift @{ $w->{todo} };
+    return unless defined $kind;
+    delete @$w{qw(asked ask_at busy)};
+
+    if ($kind eq 'hours' && $what ne 'unknown') {
+        if ($what eq 'known') {
+            $w->{hours} = $hours;
+            $what = $hours >= $w->{need} ? 'pass' : 'low';
+        }
+        HLZ::execute_cached('steam', "
+            INSERT INTO hlstats_Ads_Steam (steamId, appId, hours, state, checkedAt) VALUES (?, ?, ?, ?, UNIX_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE hours = VALUES(hours), state = VALUES(state), checkedAt = VALUES(checkedAt)
+        ", $w->{id64}, $w->{appid}, $what eq 'hidden' ? 0 : $hours, $what eq 'hidden' ? 2 : 1);
+    }
+    $member{ $w->{id64} } = time() if $what eq 'in';
+    $w->{found}{$kind} = $what;
+    @{ $w->{todo} } = () if $what eq 'unknown';
+    next_question($w);
+    step($w);
+    return;
+}
+
+# What can be done for a player now: about what is asked of him, then his welcome
+sub step
+{
+    my ($w) = @_;
+    return if $w->{gone};
+    apply($w) unless $w->{done};
+    greet($w) unless $w->{greeted};
+    return;
+}
+
+sub waited
+{
+    my ($w) = @_;
+    return $w->{team} || time() - $w->{since} >= $set{team_seconds} ? 1 : 0;
+}
+
+
+#
+# void apply (hashref player)
+#
+# Does what was found of a player, once Steam said all that was asked and he has joined a team or was waited for
+# long enough: nothing for one who has it all; the message of the line for one who lacks something, and the kick some
+# seconds later when the line says so.
+#
+
+sub apply
+{
+    my ($w) = @_;
+    return if !$w->{settled} || $w->{kick_at} || !waited($w);
+
+    $w->{done} = 1;
+    my $need = $w->{need} || 0;
+    my ($why, $line) = fails($w);
+    if (!$why) {
+        record($w, 'let in', 'steam', 0, $need) if grep { $_ eq 'unknown' } values %{ $w->{found} };
+        return;
+    }
+    my ($server, $player) = whois($w) or return;
+    my $hours = defined $w->{hours} ? $w->{hours} : 0;
+    refuse($w, $server, $player, $why, $line, { hours => $hours }, $why eq 'hours' ? $hours : 0, $why eq 'group' ? 0 : $need,
+        $why eq 'hours' ? "$hours hours, $need needed" : $why eq 'hidden' ? "his Steam profile does not show what is asked" : "not in the Steam group");
+    return;
+}
+
+
+#
+# void refuse (hashref player, object server, object player, string why, hashref line, hashref words, int value,
+#              int wanted, string said)
+#
+# A player does not have what a line asks (why: hours, hidden, group, ping): he is told its message, and kicked
+# some seconds later when that is its result. He then reads the first line of the message. It is kept, and printed
+# by the daemon (said).
+#
+
+sub refuse
+{
+    my ($w, $server, $player, $why, $line, $words, $value, $wanted, $said) = @_;
+
+    my $name = defined $player->{name} ? $player->{name} : '';
+    my %word = (
+        %{ words_of($server) }, name => $name, hours => 0, ping => ($player->{ping} || 0) + 0, limit => $wanted || '',
+        seconds => $line->{seconds}, game => $games{ $w->{game} } && length $games{ $w->{game} }{name} ? $games{ $w->{game} }{name} : $w->{game},
+        %$words,
+    );
+    my $text = fill($line->{text}, \%word);
+    HLZ::show($player, 'chat', $text);
+    $w->{refused} = 1;
+    record($w, 'told', $why, $value, $wanted);
+    if ($line->{action} != 2) {
+        HLZ::log("$name: $said: told");
+        return;
+    }
+    @$w{qw(kick_at why value wanted)} = (time() + $line->{seconds}, $why, $value, $wanted);
+    # (what he reads as he is disconnected: without the colours of the chat)
+    my ($first) = split /\s*<br\s*\/?>\s*/i, $text;
+    $w->{reason} = HLZ::colors(undef, defined $first ? $first : '');
+    HLZ::log("$name: $said: told, kicked in $line->{seconds} seconds");
+    return;
+}
+
+sub record
+{
+    my ($w, $action, $reason, $value, $wanted) = @_;
+    HLZ::execute_cached('log', "
+        INSERT INTO hlstats_Ads_Log (eventTime, serverId, playerId, steamId, name, action, reason, value, wanted)
+        VALUES (UNIX_TIMESTAMP(), ?, ?, ?, ?, ?, ?, ?, ?)
+    ", $w->{server_id}, $w->{player_id}, $w->{id64} eq '' ? 0 : $w->{id64}, substr(defined $w->{name} ? $w->{name} : '', 0, 64), $action, $reason,
+       $value || 0, $wanted || 0);
+    return;
+}
+
+
+#
+# void greet (hashref player)
+#
+# The welcome of a player, once what is asked of him is settled and he has joined a team: one of the welcomes whose
+# conditions he meets, one with a condition about him when there is one. None for a player who was just told what
+# he does not have.
+#
+
+sub greet
+{
+    my ($w) = @_;
+    return unless $w->{done} && !$w->{kick_at} && waited($w);
+    $w->{greeted} = 1;
+    return if $w->{refused};
+    my ($server, $player) = whois($w) or return;
+    my $list = messages_of($server)->{join} or return;
+
+    my ($fact, $word) = player_facts($w, $player, $server);
+    my $m = choose($list, $fact) or return;
+    later($m->{seconds}, sub {
+        my ($server, $player) = whois($w) or return;
+        say_to($player, $server, $m, $word) unless $w->{gone} || $w->{refused};
+    });
+    return;
+}
+
+
+##
+## The pings
+##
+
+#
+# void ping_check (object server)
+#
+# The game server just said the pings of its players. A player whose ping stayed above the maximum for a minute is
+# told, and kicked some seconds later when the line says so. One whose ping is back under it starts again, and the
+# kick that was coming for his ping does not come.
+#
+
+sub ping_check
+{
+    my ($server) = @_;
+    return unless $on;
+    my $addr = addr_of($server);
+    my $now  = time();
+
+    foreach my $player (HLZ::players($server)) {
+        next if $player->{is_bot} || !defined $player->{uniqueid};
+        my $w    = $seen{"$addr/$player->{uniqueid}"} or next;
+        my $line = $w->{line}{ping} or next;
+        next unless $w->{team} && !$w->{kicked};
+        my $ping = $player->{ping} || 0;
+        if ($ping <= $line->{value}) {
+            if ($w->{kick_at} && $w->{why} eq 'ping') {
+                delete $w->{kick_at};
+                HLZ::log("$player->{name}: his ping is $ping again: not kicked");
+            }
+            delete @$w{qw(ping_since ping_told)};
+            next;
+        }
+        $w->{ping_since} ||= $now;
+        next if $w->{ping_told} || $w->{kick_at} || $now - $w->{ping_since} < $set{ping_seconds};
+        $w->{ping_told} = 1;
+        refuse($w, $server, $player, 'ping', $line, { ping => $ping }, $ping, $line->{value}, "a ping of $ping, $line->{value} at most");
+    }
+    return;
+}
+
+
+#
+# void tick ()
+#
+# Every few seconds: the settings when they are a minute old; the number of the Steam group when it is to be asked;
+# the players something is waited for (a question to Steam, a team, a welcome that comes later, a kick); the pings
+# of the servers that have a maximum; the next maps; what is said before a map ends; the timed messages.
+#
+
+sub tick
+{
+    my $now = time();
+    refresh() if $now >= $next_refresh;
+    return unless $on;
+
+    find_group() if $group{name} && !$group{id} && grep { $_->{kind} eq 'group' && $_->{action} } @checks;
+
+    foreach my $key (keys %seen) {
+        my $w = $seen{$key};
+        next if $w->{done} && $w->{greeted} && !$w->{kick_at};
+        my ($server, $player) = whois($w);
+        if (!$player) {
+            # (gone without the daemon telling: its server went away)
+            $w->{gone} = 1;
+            delete $seen{$key};
+            next;
+        }
+        if ($w->{kick_at}) {
+            next if $now < $w->{kick_at};
+            delete $w->{kick_at};
+            HLZ::kick($player, $w->{reason});
+            record($w, 'kicked', @$w{qw(why value wanted)});
+            @$w{qw(done greeted kicked)} = (1, 1, 1);
+            next;
+        }
+        if ($w->{ask_at}) {
+            next if $now < $w->{ask_at};
+            delete $w->{ask_at};
+            ask($w, $w->{ask_all});
+            next;
+        }
+        # (an answer that never came, whatever the reason: he is let in)
+        if (!$w->{settled} && $w->{asked} && $now - $w->{asked} > $STEAM_SECONDS + 20) {
+            verdict($w, 'unknown');
+            next;
+        }
+        step($w);
+    }
+
+    foreach my $server (HLZ::servers()) {
+        my $addr = addr_of($server);
+        next if ($next_ping{$addr} || 0) > $now;
+        $next_ping{$addr} = $now + $PING_EVERY;
+        next unless grep { $_->{line}{ping} && $_->{team} && !$_->{kicked} && $_->{addr} eq $addr } values %seen;
+        HLZ::pings($server => \&ping_check);
+    }
+
+    nextmaps($now);
+    clocks($now);
+    timed($now);
+    return;
+}
+
+1;

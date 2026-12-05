@@ -1,0 +1,11 @@
+{
+    "name": "KAST",
+    "version": "1.0.0",
+    "api": 1,
+    "daemon": "Kast.plib",
+    "nav": "kast.nav",
+    "game": true,
+    "author": "SnipeZilla",
+    "url": "https://github.com/SnipeZilla",
+    "description": "KAST for each game: the share of his rounds in which a player got a kill or an assist, survived, or was traded. A ladder (all time and the last days), K, A, S and T of each player, ADR, trades, the MVP of each map, and KAST on the page of each player. Daily awards (KAST MVP, Assists, ADR, % and Trades) with their ribbons. Counted by the daemon from the logs of the game servers, without a plugin there (the hits, mp_logdetail, make the assists and the ADR): it needs its side on the daemon, plugins/hlstatsz/Kast.plib."
+}

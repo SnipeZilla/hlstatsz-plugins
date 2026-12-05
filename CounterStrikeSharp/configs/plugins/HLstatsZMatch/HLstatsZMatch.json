@@ -1,0 +1,6 @@
+{
+  "Spectators": true,
+  "Hostname": true,
+  "TimeoutSeconds": 180,
+  "Version": 1
+}

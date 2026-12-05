@@ -1,0 +1,11 @@
+{
+    "name": "ELO",
+    "version": "1.0.0",
+    "api": 1,
+    "daemon": "Elo.plib",
+    "nav": "ELO",
+    "game": true,
+    "author": "SnipeZilla",
+    "url": "https://github.com/SnipeZilla",
+    "description": "A ladder for each game, the way matchmaking platforms rate: every map played on a rated server is a match, and when it ends its two teams gain or lose ELO by how strong the other one was. Levels 1 to 10, placement matches, seasons, and the ELO of a player on his page. Non-strict option: bots as a team, and maps without teams. The daemon needs its side of the plugin: plugins/hlstatsz/Elo.plib."
+}

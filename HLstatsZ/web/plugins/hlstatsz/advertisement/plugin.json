@@ -1,0 +1,9 @@
+{
+    "name": "Advertisement",
+    "version": "1.0.0",
+    "api": 1,
+    "daemon": "Advertisement.plib",
+    "author": "SnipeZilla",
+    "url": "https://github.com/SnipeZilla",
+    "description": "What a server says to its players, and what it asks of them. Messages on a timer, welcomes and messages when something happens, with colours, for every server, a game or one server. A minimum of hours in the game, the Steam group, a maximum ping: the player is told first, and kicked after the seconds you choose. The daemon needs its side of the plugin: plugins/hlstatsz/Advertisement.plib."
+}

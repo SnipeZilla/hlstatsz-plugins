@@ -1,0 +1,1167 @@
+# HLstatsZ - Real-time player and clan rankings and statistics
+# Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+# Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+#
+# HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+# HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+# This version is released under the GNU General Public License v2 or later.
+# 
+# For current support and updates:
+#    https://snipezilla.com
+#    https://github.com/SnipeZilla
+#    https://forums.alliedmods.net/forumdisplay.php?f=156
+#
+# Elo: a ladder for each game. Every map played on a rated server is a match, and when it ends its two teams gain or
+# lose ELO by how strong the other one was: the way matchmaking platforms rate. When a season is over, the first three
+# of its ladder get the awards ELO Gold, Silver and Bronze of their game, as their medals. Those awards are on the
+# award pages of each game of a rated server from the start.
+#
+# Strict: a match is two teams of players, and a bot is nobody. Or not, on the rated servers the admin says so of
+# (the setting loose), for any game: a team with nobody but bots is a team too, of a set ELO, where HLstatsZ counts the
+# bots; and a map without teams (a deathmatch, every player on his own) is rated player against player, by their
+# kills (see finish_free()).
+#
+# As the daemon does, on every rated server: nothing of a match is counted while the daemon itself counts nothing
+# there (fewer players than its MinPlayers, a plugin has its ranking off, nobody but bots against its players where
+# bots are ignored): no kill, no round won, and that time is nobody's. Nor a kill in its bonus round, from the end of a
+# round until the next one starts on a server with BonusRoundIgnore. See daemon_off() and kill_off().
+#
+
+package HLZ::Plugin::Elo;
+
+use strict;
+use warnings;
+use POSIX ();
+
+HLZ::plugin(
+    name        => 'Elo',
+    version     => '1.0.0',
+    api         => 1,
+    author      => 'SnipeZilla',
+    description => 'A ladder for each game: every map on a rated server is a match, and its teams gain or lose ELO by how strong the other one was',
+    url         => 'https://github.com/SnipeZilla',
+    # The settings: what each is when nothing was saved, the least and the most it can be. Said here for both sides:
+    # the pages of the plugin on the website read the same list.
+    settings    => {
+        minutes       => [10, 1, 240],      # a map played for less is not rated
+        players       => [2, 1, 32],        # players a team, at least
+        share         => [50, 10, 100],     # percent of the match a player was there for, on one team
+        kills         => [1, 0, 1],         # no rounds: more kills wins
+        points        => [25, 5, 100],      # what two teams of the same ELO play for
+        placement     => [10, 0, 100],      # the first matches of a season, which count double
+        season_months => [0, 0, 12],        # a season starts every so many months (0: never)
+        season_keep   => [50, 0, 100],      # percent of his distance from 1,000 a player keeps in a new season
+        say           => [1, 0, 1],         # tell the players in game
+        awards        => [1, 0, 1],         # ELO Gold, Silver and Bronze for the first three of a season
+        bot_elo       => [1000, 100, 3000], # not strict: the ELO of a team of bots
+    },
+);
+
+die "it needs HLZ::show(), HLZ::not_counted() and the settings of HLZ::plugin(): update HLstatsZ\n"
+    unless defined &HLZ::show && defined &HLZ::has_table && defined &HLZ::settings && defined &HLZ::not_counted;
+
+# The settings are read again after this many seconds; the matches are looked at every so many
+my $REFRESH = 60;
+my $TICK    = 5;
+# Who is on which side is looked at every so many seconds at least
+my $SNAPSHOT = 15;
+# Two wins this close are the same round (a game that says it twice)
+my $ROUND_GAP = 3;
+# Where everyone starts, the least there is, and the ELO each level starts at (the same on the website)
+my $START  = 1000;
+my $FLOOR  = 100;
+my @LEVELS = (100, 501, 751, 901, 1051, 1201, 1351, 1531, 1751, 2001);
+# The awards of the first three of a season (HLZ::give_award): their code and their name when they are added to a game,
+# and what their count is (the ELO of the player)
+my @PODIUM = ([elo_1 => 'ELO Gold'], [elo_2 => 'ELO Silver'], [elo_3 => 'ELO Bronze']);
+my $PODIUM_VERB = 'ELO';
+# A team action that says the team won a round. (Not a part of a round: Mini_Round_Win.)
+my $ROUND_WON = qr/^(?!mini_)(?:.*_)?win(?:_team)?\z
+                 |^(?:SFUI_Notice_)?(?:Target_Bombed|Bomb_Defused|All_Hostages_Rescued|Target_Saved|Hostages_Not_Rescued
+                                      |VIP_Escaped|VIP_Assassinated|VIP_Not_Escaped|Terrorists_Escaped|Terrorists_Not_Escaped
+                                      |CTs_PreventEscape|Escaping_Terrorists_Neutralized)\z/xi;
+# The line Counter-Strike 2 and Global Offensive write when a map is over, and the final score of a team (those of the
+# two teams come one after the other: the match is over with the second, or at the next look after the first)
+my $GAME_OVER   = qr/^Game Over:/;
+my $FINAL_SCORE = qr/^Team "([^"]+)" (?:scored|final score) "(-?\d+)" with "\d+" players/;
+my $FINAL_WAIT  = 2;
+# The real games (hlstats_Games.realgame) that write the score of both teams after every round, not when the map is
+# over: there it is the score so far, and the match is over when the game says so ("Game Over:") or the map changes
+my %ROUND_SCORES = map { $_ => 1 } qw(csgo cs2);
+# "player" switched from team <CT> to <TERRORIST>: the way Counter-Strike 2 says that a player takes a side, and at
+# half time that every player goes to the other one. The daemon does not read that line: it reads the side of a player
+# in his next kill, action or chat line, so one player after the other, well after the sides were swapped.
+my $SWITCHED = qr/^"(.*?)<(-?\d+)><([^<>]*)>" switched from team <[^<>]*> to <([^<>]*)>/;
+
+my $on = 0;              # switched on on the website, with its tables
+my %set;                 # the settings
+my %loose;               # serverId => 1: a rated server that is not strict (the setting loose)
+my $wide = 0;            # its tables have what a match that is not strict needs (the website made them so)
+my %rated;               # serverId => 1: the rated servers
+my %awarded;             # code of a game => 1: it has the awards of a season (see add_awards())
+my %sides;               # code of a game => { name of a team, in small letters => 1 }: the teams a player plays on
+my %real;                # code of a game => its real game (hlstats_Games.realgame), in small letters
+my $season = 0;          # the season that runs
+my $season_start = 0;    # ... and when it started
+my %match;               # "ip:port" => the match that is played on that server (see begin())
+my %side_now;            # "ip:port" => { uniqueid => the side the game itself gave that player last } (see switched())
+my $next_refresh = 0;
+my $problem = '';
+my %said;                # text => when it was last printed
+
+HLZ::on(map_change => \&map_changed);
+HLZ::on(world_action => \&world_action);
+HLZ::on(team_action => \&team_action);
+HLZ::on(kill => \&killed);
+HLZ::on(line => \&line);
+HLZ::on(chat => \&chat);
+HLZ::on(player_leave => \&player_left);
+HLZ::on([qw(server_down config_reload)] => \&server_gone);
+HLZ::every($TICK => \&tick);
+refresh();
+
+
+##
+## The settings
+##
+
+#
+# void refresh ()
+#
+# Reads the settings again: whether the plugin is on, its options, the rated servers, the teams of each game, the
+# season that runs (and starts the next one when its time has come). And tells the website that this side is running.
+#
+
+sub refresh
+{
+    return if HLZ::importing();    # (a log is imported: nobody is on a server)
+    my $now = time();
+    $next_refresh = $now + $REFRESH;
+
+    # Off on the website, or not known there: nothing is rated, nothing is written
+    if (!HLZ::enabled()) {
+        HLZ::problem('');
+        return off();
+    }
+    my $option = HLZ::settings();
+    my $sth;
+
+    my $was = $on;
+    $problem = '';
+    $on = 1;
+    if (!$was && !(HLZ::has_table('hlstats_Elo_Results') && HLZ::has_table('hlstats_Elo_Servers'))) {
+        $on = 0;
+        $problem = "its tables are not in the database: open Admin > Plugins > Manage Plugins on the website";
+        say_once($problem);
+        off();
+    }
+    if ($on) {
+        HLZ::log("on") unless $was;
+        # (the settings HLZ::plugin() declares are all there, each between what it can be)
+        %set = %$option;
+        # The servers that are not strict: the tables must be able to hold such a match (the website makes them:
+        # Manage Plugins)
+        %loose = map { $_ => 1 } grep { /^\d{1,10}\z/ } split /,/, (defined $option->{loose} ? $option->{loose} : '');
+        $wide  = defined &HLZ::has_column && HLZ::has_column('hlstats_Elo_Matches', 'mode') && HLZ::has_column('hlstats_Elo_Results', 'place') ? 1 : 0;
+        if (%loose && !$wide) {
+            %loose   = ();
+            $problem = '"Non-strict" is ticked for a server, and the tables of ELO lack its columns (mode, bots, place): install the plugin again from Admin > Plugins > Manage Plugins on the website. It rates strictly until then';
+            say_once($problem);
+        }
+
+        %rated = ();
+        if ($sth = HLZ::query("SELECT serverId FROM hlstats_Elo_Servers")) {
+            while (my ($id) = $sth->fetchrow_array) {
+                $rated{$id} = 1;
+            }
+            $sth->finish;
+        }
+        %sides = ();
+        if ($sth = HLZ::query("SELECT game, code FROM hlstats_Teams WHERE hidden = '0'")) {
+            while (my ($game, $code) = $sth->fetchrow_array) {
+                $sides{$game}{ lc $code } = 1;
+            }
+            $sth->finish;
+        }
+        %real = ();
+        if ($sth = HLZ::query("SELECT code, realgame FROM hlstats_Games")) {
+            while (my ($code, $real) = $sth->fetchrow_array) {
+                $real{$code} = lc(defined $real && $real ne '' ? $real : $code);
+            }
+            $sth->finish;
+        }
+        # (a server that is not rated any more: its match is let go)
+        foreach my $addr (keys %match) {
+            my $server = HLZ::server($addr);
+            delete $match{$addr} unless $server && $rated{ $server->{id} || 0 };
+        }
+        seasons($now);
+        add_awards();
+        $problem = "no server is rated: tick the rated servers in Admin > Plugins > ELO on the website" unless %rated;
+    }
+
+    HLZ::problem($problem);
+    return;
+}
+
+sub off
+{
+    HLZ::log("off: switched off on the website") if $on;
+    $on = 0;
+    (%match, %rated, %side_now) = ();
+    return;
+}
+
+# A line in the output of the daemon, not at each minute
+sub say_once
+{
+    my ($text) = @_;
+    my $now = time();
+    return if ($said{$text} || 0) > $now - 600;
+    $said{$text} = $now;
+    HLZ::log($text);
+    return;
+}
+
+
+#
+# void seasons (int now)
+#
+# The season that runs: the last one that has started. The first one starts now when there is none. And when the
+# admin wants a new one every so many months, the next one starts with the month that is so many after the month
+# this one started in: once that month is here, it is written.
+# The seasons that are over since the last look get their awards (podium()), the ones the admins started on the
+# website too. When the daemon starts, the one before the season that runs gets them again: it may have ended while
+# the daemon was not running, and given again they are the same.
+#
+
+sub seasons
+{
+    my ($now) = @_;
+    my $read = sub {
+        my $sth = HLZ::query("SELECT season, startTime FROM hlstats_Elo_Seasons WHERE startTime <= ? ORDER BY season DESC LIMIT 1", $now) or return;
+        my @last = $sth->fetchrow_array;
+        $sth->finish;
+        return @last;
+    };
+    my ($number, $started) = $read->();
+    if (!$number) {
+        HLZ::execute("INSERT IGNORE INTO hlstats_Elo_Seasons (season, startTime) VALUES (1, ?)", $now);
+        ($number, $started) = $read->();
+        return unless $number;
+    }
+    my $first = $number;
+    for (1 .. 24) {
+        last unless $set{season_months};
+        my @t    = localtime($started);
+        my $next = POSIX::mktime(0, 0, 0, 1, $t[4] + $set{season_months}, $t[5], 0, 0, -1);
+        last unless defined $next && $next > $started && $next <= $now;
+        HLZ::execute("INSERT IGNORE INTO hlstats_Elo_Seasons (season, startTime) VALUES (?, ?)", $number + 1, $next);
+        my ($n, $s) = $read->();
+        last unless $n && $n > $number;
+        ($number, $started) = ($n, $s);
+        HLZ::log("season $number starts");
+    }
+    my $from = $season ? $season : $first - 1;
+    podium($_, !$season && $_ == $first - 1) foreach grep { $_ >= 1 } $from .. $number - 1;
+    ($season, $season_start) = ($number + 0, $started + 0);
+    return;
+}
+
+
+#
+# void podium (int season, bool again)
+#
+# A season is over: in each game, its first three get their award, ELO Gold, Silver and Bronze, with their ELO. The
+# same players as the medals of the website: the rank of a player is as many as have more ELO on the ladder of that
+# season, and one (two with the same ELO have the same rank, and the same award). The day of the awards is the last
+# of the season. A game where nobody is on that ladder: nobody holds its awards any more. Given again (again: when
+# the daemon starts), they are the same, and only said at DebugLevel 3.
+#
+
+sub podium
+{
+    my ($n, $again) = @_;
+    return unless $set{awards} && defined &HLZ::give_award;
+    my $sth = HLZ::query("SELECT startTime FROM hlstats_Elo_Seasons WHERE season = ?", $n + 1) or return;
+    my ($next) = $sth->fetchrow_array;
+    $sth->finish;
+    return unless $next;
+
+    # The games ELO has rated
+    my @games;
+    $sth = HLZ::query("SELECT DISTINCT game FROM hlstats_Elo_Players") or return;
+    while (my ($game) = $sth->fetchrow_array) {
+        push @games, $game;
+    }
+    $sth->finish;
+
+    my $ladder = "FROM hlstats_Elo_Players AS e JOIN hlstats_Players AS p ON p.playerId = e.playerId
+        WHERE e.game = ? AND e.season = ? AND e.matches >= ? AND p.hideranking = 0";
+    foreach my $game (sort @games) {
+        # The ELO of the third (with fewer than three, of the last), and who has that much at least
+        $sth = HLZ::query("SELECT e.elo $ladder ORDER BY e.elo DESC LIMIT 1 OFFSET 2", $game, $n, $set{placement}) or next;
+        my ($third) = $sth->fetchrow_array;
+        $sth->finish;
+        $sth = HLZ::query("SELECT e.playerId, e.elo, p.lastName $ladder AND e.elo >= ? ORDER BY e.elo DESC, e.playerId", $game, $n, $set{placement},
+            defined $third ? $third : 0) or next;
+        my (%place, @said);
+        my ($i, $rank, $last) = (0, 0, undef);
+        while (my ($playerid, $elo, $name) = $sth->fetchrow_array) {
+            $i++;
+            $rank = $i if !defined $last || $elo != $last;
+            $last = $elo;
+            next if $rank > 3;
+            push @{ $place{$rank} }, [ $playerid, $elo ];
+            push @said, "$PODIUM[$rank - 1][1] to " . (defined $name ? $name : $playerid) . " ($elo)";
+        }
+        $sth->finish;
+        foreach my $rank (1 .. 3) {
+            my ($code, $award) = @{ $PODIUM[$rank - 1] };
+            HLZ::give_award($game, $code, $place{$rank} || [], name => $award, verb => $PODIUM_VERB, time => $next - 1);
+        }
+        HLZ::log("season $n is over in $game: " . join(', ', @said), $again ? 3 : 1) if @said;
+    }
+    return;
+}
+
+#
+# void add_awards ()
+#
+# The awards of a season, ELO Gold, Silver and Bronze, are on the Global Awards page of each game of a rated server
+# from the start, with nobody holding them yet, and in its Plugin Awards: added to the game (HLZ::add_award) as the
+# first season that ends would add them. Not while the admin does not want them (the setting awards). One he took off
+# comes back when HLstatsZ starts again, as it does when a season ends.
+#
+
+sub add_awards
+{
+    return unless $set{awards} && defined &HLZ::add_award;
+    my @games;
+    my $sth = HLZ::query("SELECT DISTINCT s.game FROM hlstats_Elo_Servers AS e JOIN hlstats_Servers AS s ON s.serverId = e.serverId") or return;
+    while (my ($game) = $sth->fetchrow_array) {
+        push @games, $game if defined $game && !$awarded{$game};
+    }
+    $sth->finish;
+    foreach my $game (sort @games) {
+        my $all = 1;
+        foreach my $podium (@PODIUM) {
+            my ($code, $award) = @$podium;
+            HLZ::add_award($game, $code, name => $award, verb => $PODIUM_VERB) or $all = 0;
+        }
+        $awarded{$game} = 1 if $all;
+    }
+    return;
+}
+
+sub addr_of
+{
+    my ($server) = @_;
+    return "$server->{address}:$server->{port}";
+}
+
+sub level_of
+{
+    my ($elo) = @_;
+    return scalar(grep { $elo >= $_ } @LEVELS) || 1;
+}
+
+# 1234567 as 1,234,567
+sub number
+{
+    my ($n) = @_;
+    1 while $n =~ s/^(-?\d+)(\d{3})/$1,$2/;
+    return $n;
+}
+
+# To the nearest whole number, a half away from 0
+sub rounded
+{
+    my ($x) = @_;
+    return int($x + ($x < 0 ? -0.5 : 0.5));
+}
+
+
+##
+## A match
+##
+
+#
+# void begin (object server, string addr)
+#
+# A match starts on a server, when it is a rated one: nothing is known of it yet. What it keeps:
+#   start, last   when it started, and when who is on which side was last looked at; addr: the "ip:port" of its server
+#   played        the seconds both teams had a player
+#   side          name of a side, in small letters => the team (1 or 2) that plays as it now
+#   who           uniqueid => a player who was seen in it: playerid, name, team (the one he is on now, 0 for none),
+#                 time (team => the seconds he played with it), kills, deaths
+#   score, kills  team => the rounds it won, the kills of its players on those of the other
+#   final         team => the final score the game gave it; final_at: when the game said it is over, waiting for
+#                 the final score of the teams
+#   live          1 when the game writes that score after every round (Counter-Strike 2 and Global Offensive): final
+#                 is the score so far
+#   rounds        the rounds that were won
+#   void          why it cannot be rated, when it cannot
+#   over          it is over, and was rated or not: nothing more is counted until the next one starts
+#   loose         not strict (a server of the setting loose, when it started). Then also:
+#   bots          team => the seconds it had a bot, while both teams had somebody (see finish())
+#   free          the same match with every player on his own: who, uniqueid => who played (playerid, name, bot,
+#                 seconds, kills, deaths); played, the seconds two of them were there; kills, all of theirs
+#   alone         1 on a server where every player is on his own, whatever his team: its game type is deathmatch
+#   counts        whether the daemon counted on the server at the last look (see daemon_off()): 1, 0, undef before it
+#
+
+sub begin
+{
+    my ($server, $addr) = @_;
+    delete $match{$addr};
+    return unless $on && $server && $rated{ $server->{id} || 0 } && !HLZ::importing();
+    my $now  = time();
+    my $game = defined $server->{game} ? $server->{game} : '';
+    $match{$addr} = {
+        start => $now, last => $now, played => 0, game => $game, server_id => $server->{id}, addr => $addr,
+        map => defined $server->{map} ? $server->{map} : '', side => {}, who => {}, score => { 1 => 0, 2 => 0 }, kills => { 1 => 0, 2 => 0 },
+        rounds => 0, won_at => 0, final => {}, final_at => 0, void => '', over => 0,
+        live => $ROUND_SCORES{ $real{$game} || lc $game } ? 1 : 0,
+        loose => $loose{ $server->{id} || 0 } ? 1 : 0, bots => { 1 => 0, 2 => 0 }, free => { who => {}, played => 0, kills => 0 }, alone => 0,
+    };
+    snapshot($match{$addr}, $server);    # (who is on a side already: a match that starts after a warm-up)
+    return;
+}
+
+# The match that is played on a server, when there is one and it is not over
+sub playing
+{
+    my ($addr) = @_;
+    my $m = defined $addr ? $match{$addr} : undef;
+    return $m && !$m->{over} ? $m : undef;
+}
+
+# Whether a team of a game is one a player plays on (not the spectators, not "Unassigned")
+sub is_side
+{
+    my ($game, $team) = @_;
+    return 0 unless defined $team && length $team;
+    return $sides{$game}{ lc $team } ? 1 : 0 if $sides{$game};
+    return $team =~ /^(?:spectator|spectators|unassigned)\z/i ? 0 : 1;
+}
+
+
+#
+# void snapshot (hashref match, object server)
+#
+# Who is on which side now, and what that says of the teams. A side is the team most of its players were on: when
+# the game swaps the sides, every player is on the other side at once and the teams are the same players; a player
+# who goes over alone is on the other team. The team a player was on is the one he has played most with in this match
+# (the one of the last look before he has played): a look that comes while the daemon knows the new side of some of
+# the players only (it reads it in the lines of each) does not mix the teams. The time since the last look is counted
+# for each player with the team he is on, when both teams have a player and the daemon counts there (daemon_off()).
+# Not strict: on a server where HLstatsZ counts the bots, a side of bots is a team too (it has "a player" while it has
+# a bot), and who plays is kept for a map without teams (free_seen()).
+#
+
+sub snapshot
+{
+    my ($m, $server) = @_;
+    my $now = time();
+
+    # (the side the game itself gave a player last, where it says so: the daemon learns it later)
+    my $told = $side_now{ $m->{addr} } || {};
+    my $with_bots = $m->{loose} && bots_count($server);
+    $m->{alone} = 1 if $m->{loose} && ($server->{game_type} || 0) == 1;
+    my (%on, %bots, @seen);
+    foreach my $player (HLZ::players($server)) {
+        if ($player->{is_bot}) {
+            next unless $with_bots && defined $player->{uniqueid};
+            push @seen, [ $player, $player->{team} ];
+            $bots{ lc $player->{team} }++ if is_side($m->{game}, $player->{team});
+            next;
+        }
+        next if !defined $player->{uniqueid} || !$player->{playerid};
+        my $side = defined $told->{ $player->{uniqueid} } ? $told->{ $player->{uniqueid} } : $player->{team};
+        push @seen, [ $player, $side ] if $m->{loose};
+        next unless is_side($m->{game}, $side);
+        push @{ $on{ lc $side } }, $player;
+    }
+    # A side that is seen for the first time is the team no side is yet (the sides of players before one of bots)
+    foreach my $side (sort(keys %on), sort grep { !$on{$_} } keys %bots) {
+        next if $m->{side}{$side};
+        my %taken = map { $_ => 1 } values %{ $m->{side} };
+        my ($free) = grep { !$taken{$_} } 1, 2;
+        if ($free) {
+            $m->{side}{$side} = $free;
+        } else {
+            $m->{void} ||= 'more than two teams played it';
+        }
+    }
+    # The sides were swapped when more players are on the side of the other team than on the side of their own
+    my ($same, $other) = (0, 0);
+    foreach my $side (keys %on) {
+        my $team = $m->{side}{$side} or next;
+        foreach my $player (@{ $on{$side} }) {
+            my $was = $m->{who}{ $player->{uniqueid} } or next;
+            my $own = $was->{time}{1} > $was->{time}{2} ? 1 : $was->{time}{2} > $was->{time}{1} ? 2 : $was->{team};
+            next unless $own;
+            $own == $team ? $same++ : $other++;
+        }
+    }
+    if ($other > $same) {
+        $_ = 3 - $_ foreach values %{ $m->{side} };
+    }
+
+    my $seconds = $now - $m->{last};
+    $seconds = 0 if $seconds < 0;
+    $seconds = 120 if $seconds > 120;    # (the daemon was held up: that time is nobody's)
+    $m->{last} = $now;
+    my %team_has = map { ($m->{side}{$_} || 0) => 1 } keys %on, keys %bots;
+    # As the daemon does: the time it counts nothing on that server is nobody's. The time since the last look is of
+    # what the daemon did then: line() looks again when that changes.
+    my $counts_now = daemon_off($server) ? 0 : 1;
+    my $counts     = defined $m->{counts} ? $m->{counts} : $counts_now;
+    $m->{counts}   = $counts_now;
+    my $both       = $team_has{1} && $team_has{2} && $counts;
+    $m->{played} += $seconds if $both;
+
+    $_->{team} = 0 foreach values %{ $m->{who} };
+    foreach my $side (keys %on) {
+        my $team = $m->{side}{$side} or next;
+        foreach my $player (@{ $on{$side} }) {
+            my $who = $m->{who}{ $player->{uniqueid} } ||= { time => { 1 => 0, 2 => 0 }, kills => 0, deaths => 0 };
+            @$who{qw(playerid name team)} = ($player->{playerid}, $player->{name}, $team);
+            $who->{time}{$team} += $seconds if $both;
+        }
+    }
+    return unless $m->{loose};
+    foreach my $side (keys %bots) {
+        my $team = $m->{side}{$side} or next;
+        $m->{bots}{$team} += $seconds if $both;
+    }
+    free_seen($m, \@seen, $counts ? $seconds : 0);
+    return;
+}
+
+#
+# string daemon_off (object server)
+#
+# Why the daemon itself counts nothing of what happens on a server now, or "": the rule it has for every kill and
+# every bonus, HLZ::not_counted(), without its bonus round. A plugin has its ranking off ("plugin"), the server has
+# fewer players than its MinPlayers ("players"), or its players have nobody but bots against them where bots are
+# ignored ("bots"). For any server: the timer looks at a match too, between two lines.
+#
+
+sub daemon_off
+{
+    my ($server) = @_;
+    return '' unless $server;
+    my $why = HLZ::not_counted($server);
+    return $why eq 'bonus_round' ? '' : $why;
+}
+
+#
+# bool kill_off (object server)
+#
+# Whether the daemon itself does not count a kill on the server now, HLZ::not_counted(): daemon_off(), or its bonus
+# round (from the end of a round until the next one starts on a server with BonusRoundIgnore, and whatever else the
+# daemon takes for one).
+#
+
+sub kill_off
+{
+    my ($server) = @_;
+    return $server && HLZ::not_counted($server) ? 1 : 0;
+}
+
+# Not strict: whether a bot is somebody on a server. Where HLstatsZ counts the bots (not IgnoreBots 1).
+sub bots_count
+{
+    my ($server) = @_;
+    return $server && ($server->{ignore_bots} || 0) != 1 ? 1 : 0;
+}
+
+#
+# void free_seen (hashref match, arrayref seen, int seconds)
+#
+# Not strict: who plays now, every one on his own, for a map that is rated that way (finish_free()). seen: the
+# players, and the bots that count, each [player, his side]. Who plays: who is on a side; and, on a map nobody has
+# been on a side on or on a server where every player is on his own, whoever is not with the spectators, whatever the
+# game calls his team ("Unassigned" in Half-Life 2 Deathmatch, his own number in Half-Life). The time since the last
+# look is theirs when two of them play at least.
+#
+
+sub free_seen
+{
+    my ($m, $seen, $seconds) = @_;
+    my $f = $m->{free};
+    my $sides = %{ $m->{side} } ? 1 : 0;
+    my $any = !$sides || $m->{alone} ? 1 : 0;
+    my @play = grep { is_side($m->{game}, $_->[1]) || ($any && !(defined $_->[1] && $_->[1] =~ /^spectat/i)) } @$seen;
+    my $several = @play >= 2 ? 1 : 0;
+    $f->{played} += $seconds if $several;
+    foreach my $one (@play) {
+        my $player = $one->[0];
+        my $who = $f->{who}{ $player->{uniqueid} } ||= { seconds => 0, kills => 0, deaths => 0 };
+        @$who{qw(playerid name bot)} = ($player->{playerid}, $player->{name}, $player->{is_bot} ? 1 : 0);
+        $who->{seconds} += $seconds if $several;
+    }
+    return;
+}
+
+#
+# void free_kill (hashref match, object server, object killer, object victim)
+#
+# Not strict: a kill between two who play, whatever their teams.
+#
+
+sub free_kill
+{
+    my ($m, $server, $killer, $victim) = @_;
+    my ($kid, $vid) = map { $_->{uniqueid} } $killer, $victim;
+    return unless defined $kid && defined $vid && $kid ne $vid;
+    my $who = $m->{free}{who};
+    # (one of them was not seen yet, on a map that can be one without teams: who plays is looked at now)
+    snapshot($m, $server) if $server && !($who->{$kid} && $who->{$vid}) && ($m->{alone} || !%{ $m->{side} });
+    return unless $who->{$kid} && $who->{$vid};
+    $who->{$kid}{kills}++;
+    $who->{$vid}{deaths}++;
+    $m->{free}{kills}++;
+    return;
+}
+
+# A team won a round
+sub round_won
+{
+    my ($addr, $server, $side) = @_;
+    my $m = playing($addr) or return;
+    return unless $server && defined $side;
+    # (as the daemon does: a round won while it counts nothing there is no round of the match)
+    return if daemon_off($server);
+    my $now = time();
+    return if $now - $m->{won_at} < $ROUND_GAP;
+    snapshot($m, $server);
+    my $team = $m->{side}{ lc $side } or return;
+    $m->{won_at} = $now;
+    $m->{score}{$team}++;
+    $m->{rounds}++;
+    return;
+}
+
+# The hook map_change: the match of the map that was played is over, and one starts with the new map
+sub map_changed
+{
+    my ($e) = @_;
+    return unless $on && $e->{server};
+    if ($e->{stage} eq 'loading') {
+        finish($e->{addr}, $e->{server});
+        # (a new map: the sides the game gave on the last one are not those of this one)
+        delete $side_now{ $e->{addr} };
+        begin($e->{server}, $e->{addr});
+    } elsif (!playing($e->{addr})) {
+        begin($e->{server}, $e->{addr});
+    } else {
+        $match{ $e->{addr} }{map} = $e->{server}{map} if defined $e->{server}{map} && length $e->{server}{map};
+    }
+    return;
+}
+
+# The hook world_action: a match starts or is restarted; a round ends, or is won; the game is over
+sub world_action
+{
+    my ($e) = @_;
+    return unless $on && $e->{server} && defined $e->{action};
+    my $action = $e->{action};
+    if ($action =~ /^(?:Match_Start|Game_Commencing|Restart_Round_)/) {
+        begin($e->{server}, $e->{addr});
+    } elsif ($action eq 'Game_Over') {
+        # (Team Fortress 2 writes the final score of the teams after it)
+        my $m = playing($e->{addr}) or return;
+        $m->{final_at} ||= time();
+    } elsif ($action eq 'Round_Win' && ref $e->{properties} eq 'HASH' && defined $e->{properties}{winner}) {
+        round_won($e->{addr}, $e->{server}, $e->{properties}{winner});
+    } elsif ($action eq 'Round_End') {
+        my $m = playing($e->{addr}) or return;
+        snapshot($m, $e->{server});
+    }
+    return;
+}
+
+# The hook team_action: a team won a round, when that is what it says
+sub team_action
+{
+    my ($e) = @_;
+    return unless $on && $e->{server} && defined $e->{action} && $e->{action} =~ $ROUND_WON;
+    round_won($e->{addr}, $e->{server}, $e->{team});
+    return;
+}
+
+# The hook kill: a player killed one of the other team
+sub killed
+{
+    my ($e) = @_;
+    my $m = playing($e->{addr}) or return;
+    my ($killer, $victim) = ($e->{killer}, $e->{victim});
+    return unless $killer && $victim;
+    # (as the daemon does: not a kill it does not count itself, too few players or its bonus round)
+    return if kill_off($e->{server});
+    # (a bot is nobody. Not strict: it is somebody on a server where HLstatsZ counts the bots)
+    return if ($killer->{is_bot} || $victim->{is_bot}) && !($m->{loose} && bots_count($e->{server}));
+    free_kill($m, $e->{server}, $killer, $victim) if $m->{loose};
+    my $told = $side_now{ defined $e->{addr} ? $e->{addr} : '' } || {};
+    my ($kside, $vside) = map { defined $_->{uniqueid} && defined $told->{ $_->{uniqueid} } ? $told->{ $_->{uniqueid} } : $_->{team} } $killer, $victim;
+    return unless is_side($m->{game}, $kside) && is_side($m->{game}, $vside);
+    # (one of them was not seen on his side yet, or his side is no team yet, the bots' when they came after the last
+    # look: who is where is looked at now)
+    snapshot($m, $e->{server}) if $e->{server} && (!$m->{side}{ lc $kside } || !$m->{side}{ lc $vside }
+        || grep { !$_->{is_bot} && (!defined $_->{uniqueid} || !$m->{who}{ $_->{uniqueid} } || !$m->{who}{ $_->{uniqueid} }{team}) } $killer, $victim);
+    my $team  = $m->{side}{ lc $kside } or return;
+    my $other = $m->{side}{ lc $vside } or return;
+    return if $team == $other;
+    $m->{kills}{$team}++;
+    my $who = $m->{who};
+    $who->{ $killer->{uniqueid} }{kills}++  if defined $killer->{uniqueid} && $who->{ $killer->{uniqueid} };
+    $who->{ $victim->{uniqueid} }{deaths}++ if defined $victim->{uniqueid} && $who->{ $victim->{uniqueid} };
+    return;
+}
+
+# The hook line: the game says the map is over, or gives the final score of a team (the score so far, in a game that
+# writes it after every round)
+sub line
+{
+    my ($e) = @_;
+    return unless $on && defined $e->{line};
+    return switched($e) if index($e->{line}, '" switched from team <') > 0;
+    my $m = playing($e->{addr}) or return;
+    # (as the daemon does: a look when it starts or stops counting on that server, see snapshot())
+    if ($e->{server} && defined $m->{counts} && $m->{counts} != (daemon_off($e->{server}) ? 0 : 1)) {
+        snapshot($m, $e->{server});
+    }
+    if (my ($side, $points) = $e->{line} =~ $FINAL_SCORE) {
+        snapshot($m, $e->{server}) if $e->{server};
+        my $team = $m->{side}{ lc $side };
+        $m->{final}{$team} = $points + 0 if $team;
+        # (a game that writes it after every round: the match goes on)
+        return if $m->{live};
+        if (keys %{ $m->{final} } >= 2) {
+            finish($e->{addr}, $e->{server});
+        } else {
+            $m->{final_at} ||= time();
+        }
+        return;
+    }
+    finish($e->{addr}, $e->{server}) if $e->{line} =~ $GAME_OVER;
+    return;
+}
+
+#
+# void switched (hashref event)
+#
+# The game says a player takes a side (see $SWITCHED): that is his side from now on, for who is on which side
+# (snapshot()), whatever the daemon still has for him. On a rated server; a bot is on no team of a match.
+#
+
+sub switched
+{
+    my ($e) = @_;
+    my $server = $e->{server} or return;
+    return unless $rated{ $server->{id} || 0 } && defined $e->{addr};
+    my (undef, undef, $id, $side) = $e->{line} =~ $SWITCHED or return;
+    # (his Steam ID as the daemon keeps it: "1:234", from "[U:1:469]" or "STEAM_1:1:234")
+    $id =~ s!^\[U:1:(\d+)\]\z!($1 % 2) . ':' . int($1 / 2)!e;
+    $id =~ s/^STEAM_\d+://;
+    return unless $id =~ /^[01]:\d+\z/;
+    $side_now{ $e->{addr} }{$id} = $side;
+    return;
+}
+
+# The hook player_leave: the side the game gave a player who left is not his any more
+sub player_left
+{
+    my ($e) = @_;
+    my $told = $side_now{ defined $e->{addr} ? $e->{addr} : '' } or return;
+    delete $told->{ $e->{player}{uniqueid} } if $e->{player} && defined $e->{player}{uniqueid};
+    return;
+}
+
+# The hooks server_down and config_reload: the daemon lets go of a server, or of all of them
+sub server_gone
+{
+    my ($e) = @_;
+    if ($e->{event} eq 'server_down') {
+        delete $match{ defined $e->{addr} ? $e->{addr} : '' };
+        delete $side_now{ defined $e->{addr} ? $e->{addr} : '' };
+    } else {
+        (%match, %side_now) = ();
+    }
+    return;
+}
+
+
+#
+# void finish (string addr, object server)
+#
+# The match of a server is over: who it counts for, whether it is rated, and what it changes. Nothing more is
+# counted on that server until the next match starts.
+#
+
+sub finish
+{
+    my ($addr, $server) = @_;
+    my $m = playing($addr) or return;
+    snapshot($m, $server) if $server;
+    $m->{over} = 1;
+    # Not strict: a map nobody was on a side on, or of a server where every player is on his own, is rated player
+    # against player
+    return finish_free($m, $server) if $m->{loose} && ($m->{alone} || !%{ $m->{side} });
+
+    # Its score: the final score the game gave both teams, unless it counted nothing; else the rounds, or the kills of a
+    # map where no round was won
+    my %score = %{ $m->{score} };
+    my %final = %{ $m->{final} };
+    if (keys %final == 2 && grep { $_ } values %final) {
+        %score = %final;
+    } elsif (!$m->{rounds}) {
+        if ($set{kills}) {
+            %score = %{ $m->{kills} };
+        } else {
+            $m->{void} ||= 'no round was won in it';
+        }
+    }
+    # Who it counts for: on the team he played most with, when he was there for enough of it
+    my %team;
+    foreach my $uniqueid (sort keys %{ $m->{who} }) {
+        my $who  = $m->{who}{$uniqueid};
+        my $team = $who->{time}{1} > $who->{time}{2} ? 1 : $who->{time}{2} > $who->{time}{1} ? 2 : next;
+        next unless $m->{played} > 0 && $who->{time}{$team} * 100 >= $set{share} * $m->{played};
+        push @{ $team{$team} }, { %$who, uniqueid => $uniqueid, team => $team, seconds => $who->{time}{$team} };
+    }
+    # Not strict: a team it counts for nobody of, that had bots for enough of the match, is a team of bots
+    my %bots = map { $_ => 1 } grep { $m->{loose} && !@{ $team{$_} || [] } && $m->{played} > 0 && $m->{bots}{$_} * 100 >= $set{share} * $m->{played} } 1, 2;
+    my $why = $m->{void}
+           || ($m->{played} < $set{minutes} * 60 ? "it was played for less than $set{minutes} minutes" : '')
+           || ((grep { !$bots{$_} && @{ $team{$_} || [] } < $set{players} } 1, 2) ? "a team had fewer than $set{players} players who were there for $set{share}% of it" : '')
+           || ($bots{1} && $bots{2} ? 'nobody but bots played it' : '');
+    if ($why) {
+        # (said when it was a match at all: somebody played it for a minute)
+        if ($m->{played} >= 60) {
+            HLZ::log("the match on " . (defined $m->{map} ? $m->{map} : '') . " is not rated: $why", 3);
+            HLZ::show($server, 'chat', "{olive}ELO{default}: this match is not rated, $why.") if $set{say} && $server;
+        }
+        return;
+    }
+    rate($m, $server, \%score, \%team, \%bots);
+    return;
+}
+
+
+#
+# void rate (hashref match, object server, hashref score, hashref teams, hashref bots)
+#
+# What a match changes: for each team by its average ELO against the other one's, the same for each of its players
+# (twice that for one who is in his placement). Written, and told in game.
+# bots (not strict): team => 1 for a team of bots. Its ELO is the setting bot_elo, and nothing is written for it.
+#
+
+sub rate
+{
+    my ($m, $server, $score, $team, $bots) = @_;
+    my $game = $m->{game};
+    my $now  = time();
+    my @all  = map { @{ $team->{$_} || [] } } 1, 2;
+
+    # Where each player is in this season: his line, or what he starts it with
+    line_of($_, $game) foreach @all;
+    my %average = map { my $list = $team->{$_} || []; my $sum = 0; $sum += $_->{elo} foreach @$list; ($_ => $bots->{$_} ? $set{bot_elo} : rounded($sum / @$list)) } 1, 2;
+
+    my $winner   = $score->{1} > $score->{2} ? 1 : $score->{2} > $score->{1} ? 2 : 0;
+    my $expected = 1 / (1 + 10 ** (($average{2} - $average{1}) / 400));
+    my $scored   = $winner == 1 ? 1 : $winner == 2 ? 0 : 0.5;
+    my %change   = (1 => rounded(2 * $set{points} * ($scored - $expected)));
+    $change{1}   = $winner == 1 ? 1 : -1 if $winner && !$change{1};    # (a win is worth something)
+    $change{2}   = -$change{1};
+
+    my $id = written($m, $now, [ $score->{1}, $score->{2}, $winner, $average{1}, $average{2}, $change{1}, $change{2}, scalar(@all) ],
+        0, $bots->{1} ? 1 : $bots->{2} ? 2 : 0) or return;
+
+    foreach my $p (@all) {
+        settle($id, $p, $change{ $p->{team} }, !$winner ? 0 : $winner == $p->{team} ? 1 : -1, $game, $now, 0);
+    }
+    HLZ::log(sprintf("match %d on %s: %d-%d, %d players, %+d / %+d%s", $id, defined $m->{map} ? $m->{map} : '', $score->{1}, $score->{2},
+        scalar(@all), $change{1}, $change{2}, %$bots ? ' (against bots)' : ''));
+
+    return unless $set{say} && $server;
+    my ($first, $second) = $winner == 2 ? (2, 1) : (1, 2);
+    HLZ::show($server, 'chat', sprintf("{olive}ELO{default} match: {gold}%d{default} - {gold}%d{default} (%s / %s)", $score->{$first}, $score->{$second},
+        map { $bots->{$_} ? 'bots' : colored($change{$_}) } $first, $second));
+    foreach my $p (@all) {
+        my $player = HLZ::player($server, $p->{uniqueid}) or next;
+        HLZ::show($player, 'chat', standing($p, $game, 1));
+    }
+    return;
+}
+
+# Where a player is in this season: his line, or what he starts it with
+sub line_of
+{
+    my ($p, $game) = @_;
+    my $sth = HLZ::query("SELECT elo, matches, wins, draws, losses, streak, bestStreak, peak, form FROM hlstats_Elo_Players WHERE playerId = ? AND game = ? AND season = ?", $p->{playerid}, $game, $season);
+    my @line = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    if (@line) {
+        @$p{qw(elo matches wins draws losses streak best peak form)} = @line;
+    } else {
+        @$p{qw(elo matches wins draws losses streak best peak form)} = (first_elo($p->{playerid}, $game), 0, 0, 0, 0, 0, 0, 0, '');
+    }
+    return;
+}
+
+#
+# int written (hashref match, int now, arrayref values, int mode, int bots)
+#
+# A match that is rated is written. values: its two scores, its winner, the ELO of the two teams, what each gains or
+# loses, how many players it counts for. mode: 0 two teams, 1 every player on his own. bots: the team that is one of
+# bots (1 or 2), in a match of two teams; how many bots played it, in one without teams. (Those two where the tables
+# have them: $wide.) Returns its id.
+#
+
+sub written
+{
+    my ($m, $now, $values, $mode, $bots) = @_;
+    my @more = $wide ? ([ mode => $mode ], [ bots => $bots ]) : ();
+    HLZ::execute("
+        INSERT INTO hlstats_Elo_Matches (game, serverId, season, map, startTime, endTime, score1, score2, winner, elo1, elo2, change1, change2, players" . join('', map { ", $_->[0]" } @more) . ")
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?" . (', ?' x @more) . ")
+    ", $m->{game}, $m->{server_id} || 0, $season, substr(defined $m->{map} ? $m->{map} : '', 0, 64), $m->{start}, $now, @$values, map { $_->[1] } @more);
+    my $sth = HLZ::query("SELECT LAST_INSERT_ID()");
+    my ($id) = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    return $id;
+}
+
+#
+# void settle (int match, hashref player, int change, int result, string game, int now, int place)
+#
+# What a match changes for a player: his ELO (twice the change for one who is in his placement, never under the least
+# there is), and his line of the season: one more match, won (result 1), lost (-1) or a draw (0), his streak, his
+# peak, his form. Written with his result of the match. place: where he finished a match without teams, 0 in one of
+# two teams.
+#
+
+sub settle
+{
+    my ($id, $p, $change, $result, $game, $now, $place) = @_;
+    my $placing = $p->{matches} < $set{placement} ? $p->{matches} + 1 : 0;
+    my $before  = $p->{elo};
+    $p->{elo}  += $change * ($placing ? 2 : 1);
+    $p->{elo}   = $FLOOR if $p->{elo} < $FLOOR;
+    $p->{matches}++;
+    $p->{ $result > 0 ? 'wins' : $result < 0 ? 'losses' : 'draws' }++;
+    $p->{streak} = $result > 0 ? ($p->{streak} > 0 ? $p->{streak} + 1 : 1) : $result < 0 ? ($p->{streak} < 0 ? $p->{streak} - 1 : -1) : 0;
+    $p->{best}   = $p->{streak} if $p->{streak} > $p->{best};
+    $p->{peak}   = $p->{elo} if $p->{elo} > $p->{peak} || $p->{matches} == 1;
+    $p->{form}   = substr($p->{form} . ($result > 0 ? 'W' : $result < 0 ? 'L' : 'D'), -5);
+    @$p{qw(before placing result)} = ($before, $placing, $result);
+
+    HLZ::execute("
+        INSERT INTO hlstats_Elo_Results (matchId, playerId, team, result, eloBefore, eloAfter, placement, kills, deaths, seconds" . ($wide ? ', place' : '') . ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?" . ($wide ? ', ?' : '') . ")
+    ", $id, $p->{playerid}, $p->{team}, $result, $before, $p->{elo}, $placing, $p->{kills}, $p->{deaths}, $p->{seconds}, $wide ? $place : ());
+    HLZ::execute("
+        INSERT INTO hlstats_Elo_Players (playerId, game, season, elo, matches, wins, draws, losses, streak, bestStreak, peak, form, lastMatch)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE elo = VALUES(elo), matches = VALUES(matches), wins = VALUES(wins), draws = VALUES(draws), losses = VALUES(losses),
+            streak = VALUES(streak), bestStreak = VALUES(bestStreak), peak = VALUES(peak), form = VALUES(form), lastMatch = VALUES(lastMatch)
+    ", $p->{playerid}, $game, $season, @$p{qw(elo matches wins draws losses streak best peak form)}, $now);
+    return;
+}
+
+
+##
+## Not strict: a map without teams
+##
+
+#
+# void finish_free (hashref match, object server)
+#
+# A match where every player is on his own is over: a deathmatch without teams, or with teams whose players kill each
+# other (the game type of the server). Who it counts for: who played (free_seen()) for enough of it and killed or
+# died in it (not one who watched, whatever the game calls that), a bot too on a server where the bots count. It is
+# rated when it was long enough, with twice the players a team needs at least (a player among them), and a kill.
+#
+
+sub finish_free
+{
+    my ($m, $server) = @_;
+    my $f = $m->{free};
+    my @all;
+    foreach my $uniqueid (sort keys %{ $f->{who} }) {
+        my $who = $f->{who}{$uniqueid};
+        next unless $f->{played} > 0 && $who->{seconds} * 100 >= $set{share} * $f->{played};
+        next unless $who->{bot} || $who->{playerid};
+        next unless $who->{kills} || $who->{deaths};
+        push @all, { %$who, uniqueid => $uniqueid, team => 0 };
+    }
+    return unless $f->{kills} && grep { !$_->{bot} } @all;
+    my $least = 2 * $set{players};
+    my $why = ($f->{played} < $set{minutes} * 60 ? "it was played for less than $set{minutes} minutes" : '')
+           || (@all < $least ? "fewer than $least players were there for $set{share}% of it" : '');
+    if ($why) {
+        if ($f->{played} >= 60) {
+            HLZ::log("the match on " . (defined $m->{map} ? $m->{map} : '') . " is not rated: $why", 3);
+            HLZ::show($server, 'chat', "{olive}ELO{default}: this match is not rated, $why.") if $set{say} && $server;
+        }
+        return;
+    }
+    rate_free($m, $server, \@all);
+    return;
+}
+
+#
+# void rate_free (hashref match, object server, arrayref all)
+#
+# What a match without teams changes. Each one played every other: he beat those with fewer kills (as many: with more
+# deaths), and was expected to beat each by their ELO, as a team is. His change is that of the average of these games:
+# with the points of an even match, the first of players of the same ELO gains them, the last loses them, the one in
+# the middle nothing. He won the match when he beat more of them than beat him. A bot has the ELO of bots, and nothing
+# is written for it.
+#
+
+sub rate_free
+{
+    my ($m, $server, $all) = @_;
+    my $game = $m->{game};
+    my $now  = time();
+    my @humans = grep { !$_->{bot} } @$all;
+    line_of($_, $game) foreach @humans;
+    $_->{elo} = $set{bot_elo} foreach grep { $_->{bot} } @$all;
+
+    foreach my $p (@$all) {
+        my ($beat, $lost, $expected) = (0, 0, 0);
+        foreach my $o (@$all) {
+            next if $o == $p;
+            my $better = $p->{kills} <=> $o->{kills} || $o->{deaths} <=> $p->{deaths};
+            $better > 0 ? $beat++ : $better < 0 ? $lost++ : 0;
+            $expected += 1 / (1 + 10 ** (($o->{elo} - $p->{elo}) / 400));
+        }
+        my $games = @$all - 1;
+        $p->{place}  = $lost + 1;
+        $p->{won}    = $beat > $lost ? 1 : $beat < $lost ? -1 : 0;
+        $p->{change} = rounded(2 * $set{points} * ($beat + ($games - $beat - $lost) / 2 - $expected) / $games);
+    }
+    my @placed = sort { $a->{place} <=> $b->{place} || $a->{uniqueid} cmp $b->{uniqueid} } @$all;
+    my ($sum, $most, $least) = (0, 0, 0);
+    foreach my $p (@humans) {
+        $sum  += $p->{elo};
+        $most  = $p->{change} if $p->{change} > $most;
+        $least = $p->{change} if $p->{change} < $least;
+    }
+    my $average = rounded($sum / @humans);
+    my $id = written($m, $now, [ $placed[0]{kills}, @placed > 1 ? $placed[1]{kills} : 0, 0, $average, $average, $most, $least, scalar(@humans) ],
+        1, scalar(@$all) - @humans) or return;
+
+    settle($id, $_, $_->{change}, $_->{won}, $game, $now, $_->{place}) foreach @humans;
+    HLZ::log(sprintf("match %d on %s: every player on his own, %d players%s, first %s with %d kills, %+d to %+d", $id, defined $m->{map} ? $m->{map} : '',
+        scalar(@humans), @$all > @humans ? ' and ' . (@$all - @humans) . ' bots' : '', defined $placed[0]{name} ? $placed[0]{name} : '', $placed[0]{kills}, $most, $least));
+
+    return unless $set{say} && $server;
+    HLZ::show($server, 'chat', sprintf("{olive}ELO{default} match: {green}%s{default} is first of %d with {gold}%d{default} kills", defined $placed[0]{name} ? $placed[0]{name} : '',
+        scalar(@$all), $placed[0]{kills}));
+    foreach my $p (@humans) {
+        my $player = HLZ::player($server, $p->{uniqueid}) or next;
+        HLZ::show($player, 'chat', sprintf("{olive}ELO{default}: #%d of %d in this match. ", $p->{place}, scalar(@$all)) . standing($p, $game, 1));
+    }
+    return;
+}
+
+# +25 in green, -25 in red
+sub colored
+{
+    my ($change) = @_;
+    return sprintf("%s%+d{default}", $change > 0 ? '{green}' : $change < 0 ? '{red}' : '', $change);
+}
+
+
+#
+# int first_elo (int playerid, string game)
+#
+# The ELO a player starts this season with: between 1000 and where he finished the last season he played, of which he
+# keeps a share of the distance for each season since. 1000 for one who never played.
+#
+
+sub first_elo
+{
+    my ($playerid, $game) = @_;
+    my $sth = HLZ::query("SELECT season, elo FROM hlstats_Elo_Players WHERE playerId = ? AND game = ? AND season < ? ORDER BY season DESC LIMIT 1", $playerid, $game, $season);
+    my ($last, $elo) = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    return $START unless defined $last;
+    my $first = rounded($START + ($elo - $START) * ($set{season_keep} / 100) ** ($season - $last));
+    return $first < $FLOOR ? $FLOOR : $first;
+}
+
+
+#
+# string standing (hashref player, string game, bool after_match)
+#
+# What a player is told of his ELO: his ELO, his level and his rank, or how far he is in his placement. After a
+# match, with what it changed. The rank is among the players of the ladder: as many as have more, and one.
+#
+
+sub standing
+{
+    my ($p, $game, $after) = @_;
+    if ($p->{matches} < $set{placement}) {
+        return sprintf("{olive}ELO{default}: placement match {gold}%d{default} of %d%s", $p->{matches}, $set{placement},
+            !$after ? '' : $p->{result} > 0 ? ', {green}won{default}' : $p->{result} < 0 ? ', {red}lost{default}' : ', a draw');
+    }
+    my $sth = HLZ::query("
+        SELECT COUNT(*) FROM hlstats_Elo_Players AS e JOIN hlstats_Players AS p ON p.playerId = e.playerId
+        WHERE e.game = ? AND e.season = ? AND e.matches >= ? AND p.hideranking = 0 AND e.elo > ?
+    ", $game, $season, $set{placement}, $p->{elo});
+    my ($above) = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    return sprintf("{olive}ELO{default} {gold}%s{default}%s, level {gold}%d{default}, #%d", number($p->{elo}),
+        !$after ? '' : $p->{placing} ? ' (placement done)' : ' (' . colored($p->{elo} - $p->{before}) . ')', level_of($p->{elo}), ($above || 0) + 1);
+}
+
+# The hook chat: a player asks for his ELO
+sub chat
+{
+    my ($e) = @_;
+    return unless $on && $set{say} && defined $e->{message} && $e->{message} =~ /^\/?elo\z/i;
+    my ($server, $player) = ($e->{server}, $e->{player});
+    return unless $server && $player && $player->{playerid};
+    my $game = defined $server->{game} ? $server->{game} : '';
+    my $sth  = HLZ::query("SELECT elo, matches FROM hlstats_Elo_Players WHERE playerId = ? AND game = ? AND season = ?", $player->{playerid}, $game, $season);
+    my ($elo, $matches) = $sth ? $sth->fetchrow_array : ();
+    $sth->finish if $sth;
+    HLZ::show($player, 'chat', defined $elo ? standing({ elo => $elo, matches => $matches }, $game, 0)
+        : "{olive}ELO{default}: no rated match yet this season" . ($rated{ $server->{id} || 0 } ? '' : ' (this server is not rated)'));
+    return;
+}
+
+
+#
+# void tick ()
+#
+# Every few seconds: the settings when they are a minute old, and who is on which side in the matches that are
+# played.
+#
+
+sub tick
+{
+    my $now = time();
+    refresh() if $now >= $next_refresh;
+    return unless $on;
+    foreach my $addr (keys %match) {
+        my $m = playing($addr) or next;
+        my $server = HLZ::server($addr);
+        # The game said it is over, and gave the final score of one team or none
+        if ($m->{final_at} && $now - $m->{final_at} >= $FINAL_WAIT) {
+            finish($addr, $server);
+            next;
+        }
+        next if !$server || $now - $m->{last} < $SNAPSHOT;
+        snapshot($m, $server);
+    }
+    return;
+}
+
+1;

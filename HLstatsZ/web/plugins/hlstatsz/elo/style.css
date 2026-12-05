@@ -1,0 +1,100 @@
+/* ELO: its page (the ladder of a game), its settings in the admin panel, and its part of the page of a player */
+.elo-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; }
+.elo-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.elo-tabs a { padding: 6px 14px; border-radius: 6px; border: var(--card-border); text-decoration: none; font-weight: 600; }
+.elo-tabs a.active, .elo-tabs a:hover { background: var(--button-bg); color: var(--button-color); border-color: transparent; }
+.elo-seasons { width: auto; }
+.elo-sub { margin: 22px 0 8px; font-size: 1.1em; }
+.elo-note, .elo-muted { opacity: .7; }
+.elo-empty { margin: 24px 0; opacity: .8; }
+.elo-games { line-height: 2; }
+
+/* A level: its number in the colour of its tier */
+.elo-level { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 7px; font-weight: 700; font-size: 13px;
+             color: #10161c; background: #9aa7b4; box-shadow: inset 0 -3px 0 rgba(0, 0, 0, .22); }
+.elo-l2, .elo-l3 { background: #55c66b; }
+.elo-l4, .elo-l5, .elo-l6, .elo-l7 { background: #f3c93a; }
+.elo-l8, .elo-l9 { background: #ff8a2b; }
+.elo-l10 { background: #e8383d; color: #fff; }
+/* smaller, in a line of text: on the page of a player (player.php) */
+.elo-level.is-small { width: 20px; height: 20px; margin: -3px 0; border-radius: 5px; font-size: 11px; vertical-align: middle; box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .22); }
+
+/* A medal: gold, silver and bronze for the first three of a season that ended (medal.php, the icons of their awards);
+   smaller in a line of text, bigger next to the name of the player and in the rules */
+.elo-medal { display: inline-block; margin: -4px 0; line-height: 0; vertical-align: middle; }
+.elo-medal img { width: 26px; height: 26px; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .45)); }
+.elo-medal.is-small { margin: -3px 0; }
+.elo-medal.is-small img { width: 20px; height: 20px; }
+.elo-medals { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.elo-player-head .elo-medal img { width: 34px; height: 34px; }
+.elo-rule-medals { display: flex; align-items: center; gap: 14px; }
+.elo-rule-medals .elo-medals { flex: none; }
+.elo-rule-medals .elo-medal { margin: 0; }
+.elo-rule-medals .elo-medal img { width: 40px; height: 40px; }
+
+.elo-table td, .elo-table th { vertical-align: middle; }
+.elo-elo { font-weight: 700; }
+.elo-up { color: #62d26f; font-weight: 600; }
+.elo-down { color: #f0666a; font-weight: 600; }
+.elo-same { opacity: .7; }
+.elo-won { font-weight: 700; color: #62d26f; }
+.elo-free { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: .85em; font-weight: 600; background: rgba(154, 167, 180, .25); }
+.elo-match.is-free { grid-template-columns: 1fr; }
+
+/* The last results of a player, the last one on the right */
+.elo-form { display: inline-flex; gap: 3px; vertical-align: middle; }
+.elo-form i { display: inline-block; width: 18px; height: 18px; border-radius: 4px; font: 700 11px/18px sans-serif; text-align: center; color: #10161c; }
+.elo-form .elo-w { background: #62d26f; }
+.elo-form .elo-l { background: #f0666a; }
+.elo-form .elo-d { background: #9aa7b4; }
+.elo-result { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: .85em; font-weight: 600; background: rgba(154, 167, 180, .25); }
+.elo-result.is-won { background: rgba(98, 210, 111, .2); color: #62d26f; }
+.elo-result.is-lost { background: rgba(240, 102, 106, .2); color: #f0666a; }
+
+/* The players who are still in placement */
+.elo-waiting { display: flex; flex-wrap: wrap; gap: 8px; }
+.elo-waiting > span { padding: 4px 10px; border-radius: 14px; background: var(--card-bg); border: var(--card-border); }
+.elo-waiting b { margin-left: 6px; opacity: .7; font-weight: 600; }
+
+/* One player */
+.elo-player-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
+.elo-player-head h1 { margin: 0; }
+.elo-player-head .elo-level { width: 38px; height: 38px; font-size: 18px; border-radius: 10px; }
+.elo-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.elo-tile { padding: 12px 14px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); display: flex; flex-direction: column; gap: 3px; }
+.elo-tile span { font-size: .8em; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+.elo-tile b { font-size: 1.6em; line-height: 1.15; }
+.elo-tile small { opacity: .75; }
+.elo-graph { display: block; width: 100%; height: auto; max-height: 260px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
+.elo-graph-line { fill: none; stroke: #66c0f4; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+.elo-graph-dot { fill: #66c0f4; }
+.elo-graph-level { stroke: currentColor; stroke-width: 1; stroke-dasharray: 4 5; opacity: .25; }
+.elo-graph-text { fill: currentColor; font-size: 11px; opacity: .6; }
+
+/* One match: its two teams side by side */
+.elo-match { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+.elo-team { border-radius: 8px; background: var(--card-bg); border: var(--card-border); overflow: hidden; }
+.elo-team-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: var(--card-border); }
+.elo-team-head .elo-score { font-size: 1.6em; font-weight: 700; }
+.elo-team.is-won { border-color: rgba(98, 210, 111, .5); }
+.elo-team.is-won .elo-result { background: rgba(98, 210, 111, .2); color: #62d26f; }
+.elo-team.is-lost .elo-result { background: rgba(240, 102, 106, .2); color: #f0666a; }
+
+/* How it works: the levels */
+.elo-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.elo-levels > div { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
+
+/* The settings, in the admin panel */
+.elo-admin .elo-servers { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 18px; margin: 4px 0 10px; }
+.elo-admin .elo-server { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.elo-admin .elo-loose { font-size: .92em; white-space: nowrap; }
+.elo-admin .elo-loose small { opacity: .65; }
+.elo-admin .elo-game { grid-column: 1 / -1; margin-top: 8px; font-size: .85em; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+.elo-admin .elo-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 22px; align-items: end; }
+.elo-admin .elo-fields label { display: flex; flex-direction: column; gap: 3px; }
+.elo-admin .elo-fields label > span { font-size: .85em; opacity: .8; }
+.elo-admin .elo-fields label.elo-tick { flex-direction: row; align-items: center; gap: 8px; }
+.elo-admin .elo-fields input[type="number"], .elo-admin .elo-fields select { width: 110px; }
+.elo-admin .elo-danger { color: #e06c6c; }
+.elo-admin .elo-bar { justify-content: flex-start; margin-top: 14px; }
+.elo-admin [data-tooltip] { cursor: help; border-bottom: 1px dotted currentColor; }
