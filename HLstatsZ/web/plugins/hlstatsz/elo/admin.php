@@ -108,25 +108,28 @@ $tick  = fn($key, $label, $tip = '', $on = null, $class = '') => '<label class="
 ?>
 <div class="hlstats-admin-propgroup">
 <b>Rated servers</b>
-<p class="elo-note">A match is two teams of players, and a bot is nobody: the way matchmaking platforms rate. Tick <i>Non-strict</i> on a server of any other kind. Where HLstatsZ counts the bots (IgnoreBots off in the settings of that server), a team with nobody but bots is a team too: players against bots is a match (Left 4 Dead). And a map without teams, every player on his own, is rated player against player by their kills: a deathmatch without teams, or a server whose Game Type is deathmatch.</p>
-<div class="elo-servers">
+<p class="elo-note">ELO rates matches between two teams of players, like matchmaking platforms do: bots don't count.<br>
+<i>Non-strict</i>: for any other server. Players against bots is a match (IgnoreBots off, e.g. Left 4 Dead), and free-for-all is rated player against player by kills.</p>
+<div class="elo-games-admin">
 <?php
+// (the servers of each game: a server's name, then its two ticks, in columns)
 $game = null;
 foreach ($servers as $serverId => $server) {
     if ($server['game'] !== $game) {
+        echo ($game !== null ? '</div>' : '') . '<div class="elo-game-admin"><b class="elo-game">' . $h($server['gameName'] ?? $server['game']) . '</b>';
         $game = $server['game'];
-        echo '<div class="elo-game">' . $h($server['gameName'] ?? $game) . '</div>';
     }
-    echo '<div class="elo-server"><label class="elo-tick"><input type="checkbox" name="servers[]" value="' . $serverId . '"' . (isset($rated[$serverId]) ? ' checked' : '') . '> ' . $h($server['name']) . '</label>'
+    echo '<div class="elo-server-row"><span class="elo-server-name">' . $h($server['name']) . '</span>'
+       . '<label class="elo-tick elo-rated"><input type="checkbox" name="servers[]" value="' . $serverId . '"' . (isset($rated[$serverId]) ? ' checked' : '') . '> <small>Rated</small></label>'
        . '<label class="elo-tick elo-loose"><input type="checkbox" name="loose[]" value="' . $serverId . '"' . (isset($loose[$serverId]) ? ' checked' : '') . '> <small>Non-strict</small></label></div>';
 }
+echo $game !== null ? '</div>' : '';
 ?>
 </div>
 </div>
 
 <div class="hlstats-admin-propgroup">
 <b>A match</b>
-<p class="elo-note">A match follows HLstatsZ, on every rated server. While a server has fewer players than its MinPlayers, nothing of it is counted: no kill, no round won, and that time is not played. Nor a kill in its bonus round, from the end of a round to the start of the next, where the server has BonusRoundIgnore.</p>
 <div class="elo-fields">
     <?= $field('minutes', 'Played at least', 'A shorter map is not rated', 'minutes') ?>
     <?= $field('players', 'Players a team, at least', 'Bots are not players', '') ?>
@@ -151,6 +154,9 @@ foreach ($servers as $serverId => $server) {
     <label><span data-tooltip="It starts with a month">A new season every</span>
         <select name="season_months"><?php foreach ($every as $n => $label) { echo '<option value="' . $n . '"' . ($n === $months ? ' selected' : '') . '>' . $h($label) . '</option>'; } ?></select></label>
     <?= $field('season_keep', 'A player keeps', 'Of the distance between 1,000 and where he finished. 0: everyone starts at 1,000 again. 100: nothing changes.', '%') ?>
+    <?= $field('reward_1', 'Points for the 1st', 'Points of the ranking of HLstatsZ, given to the first of each game when a season ends. Two with the same ELO have the same place. 0: none.', 'points') ?>
+    <?= $field('reward_2', 'Points for the 2nd', '', 'points') ?>
+    <?= $field('reward_3', 'Points for the 3rd', '', 'points') ?>
     <?= $tick('awards', 'Awards for the first three', 'ELO Gold, Silver and Bronze: in the awards of each game of a rated server from the start (Global Awards), and when a season ends its first three get them (the awards of the player). Renamed in Game Settings > the game > Plugin Awards. Taken off there, they come back: untick this to stop them.') ?>
     <?= $tick('new_season', 'Start season ' . ($season + 1) . ' now', '', false) ?>
     <?= $tick('start_over', 'Erase every ELO and match', 'Season 1 starts now. The rated servers and these settings stay.', false, 'elo-danger') ?>

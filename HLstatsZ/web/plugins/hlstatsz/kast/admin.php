@@ -92,14 +92,17 @@ $tick  = fn($key, $label, $tip = '', $on = null, $class = '') => '<label class="
 ?>
 <div class="hlstats-admin-propgroup">
 <b>Games</b> <span class="kast-note"><?= nf($players) ?> players &middot; <?= nf($rounds) ?> rounds counted &middot; <?= nf($mvps) ?> MVPs</span>
-<p class="kast-note">KAST is for games played in rounds where a dead player waits for the next one: Counter-Strike. In a game where the players come back (Team Fortress 2, Day of Defeat, Half-Life 2 Deathmatch...) "survived the round" means nothing: a round where a player dies twice is not counted. The games of each server are listed with their servers: tick <i>Not counted</i> on a server of a game it is for to leave it out (a deathmatch, a fun mod).</p>
-<p class="kast-note"><i>Non-strict</i> is for those other games, any with two teams (Left 4 Dead against bots too, where HLstatsZ counts the bots: IgnoreBots off in the settings of that server). On a server ticked so, where the players come back each life is a round: with a kill or an assist before he died, or his death traded, and survived when he still lived as the round or the map ended. A round needs no end line from the game there, and what HLstatsZ itself does not count is not counted: a kill on a server with fewer players than its MinPlayers, or in its bonus round (BonusRoundIgnore). A round nobody comes back in is counted as ever. Not for a deathmatch where every player is on his own (no teams, or a server whose Game Type is deathmatch): KAST is of two teams, nothing is counted there.</p>
+<p class="kast-note">KAST is made for round-based games like competitive Counter-Strike, where players respawn only when a new round starts.<br>
+<i>Non-strict</i>: for games where players respawn during a round (team deathmatch, Team Fortress 2, Left 4 Dead). The rules are looser: each life counts as a round.<br>
+<i>Not counted</i>: leaves that server out. KAST needs two teams: free-for-all is never counted.</p>
 <div class="kast-games-admin">
 <?php
 foreach ($games as $code => $game) {
-    echo '<div class="kast-game-admin"><label class="kast-tick"><input type="checkbox" name="games[]" value="' . $h($code) . '"' . (isset($counted[$code]) ? ' checked' : '') . '> <b>' . $h($game['name']) . '</b></label>';
+    echo '<div class="kast-game-admin"><label class="kast-tick kast-game"><input type="checkbox" name="games[]" value="' . $h($code) . '"' . (isset($counted[$code]) ? ' checked' : '') . '> <b>' . $h($game['name']) . '</b></label>';
+    // (each server: its name, then its two ticks, in columns)
     foreach ($game['servers'] as $serverId => $server) {
-        echo '<div class="kast-server-row"><label class="kast-tick kast-server"><input type="checkbox" name="skip[]" value="' . $serverId . '"' . (isset($skipped[$serverId]) ? ' checked' : '') . '> <span>' . $h($server) . '</span> <small>Not counted</small></label>'
+        echo '<div class="kast-server-row"><span class="kast-server-name">' . $h($server) . '</span>'
+           . '<label class="kast-tick kast-skip"><input type="checkbox" name="skip[]" value="' . $serverId . '"' . (isset($skipped[$serverId]) ? ' checked' : '') . '> <small>Not counted</small></label>'
            . '<label class="kast-tick kast-loose"><input type="checkbox" name="loose[]" value="' . $serverId . '"' . (isset($loose[$serverId]) ? ' checked' : '') . '> <small>Non-strict</small></label></div>';
     }
     echo '</div>';
@@ -114,7 +117,6 @@ foreach ($games as $code => $game) {
     <?= $field('trade', 'Traded within', 'A player killed by an enemy who is killed by one of his team mates within that many seconds was traded. Stat sites use 3 to 5.', 'seconds') ?>
     <?= $field('assist', 'Damage for an assist', 'To an enemy a team mate killed in that round. Counter-Strike 2 gives an assist for 41. In Counter-Strike 2 and Global Offensive the game says who has an assist itself, and that is what is counted.', 'health') ?>
     <?= $tick('flash', 'A flash assist is an assist', 'Counter-Strike 2 and Global Offensive: an enemy killed while he is blinded by your flashbang') ?>
-    <?= $tick('logdetail', 'Switch the logging of hits on', 'The assists and the ADR come from the hits (mp_logdetail). A game server that does not log them is told to (mp_logdetail 1 or 3, by rcon), at each map.') ?>
 </div>
 </div>
 
@@ -142,7 +144,7 @@ foreach ($games as $code => $game) {
 
 <div class="hlstats-admin-propgroup">
 <b>Daily awards</b>
-<p class="kast-note">The best of each day in each game KAST is counted on, given by HLstatsZ with its other awards (hlstats-awards.pl, each night): on the Daily Awards page and with the awards of the player, and who leads since the start on the Global Awards page. With KAST MVP, the player who was MVP most often that day. Each game has them from the start: Game Settings &rsaquo; the game &rsaquo; Plugin Awards, where they are renamed or taken off. One taken off comes back when HLstatsZ starts again, while it is ticked here; unticked, nobody gets it any more.</p>
+<p class="kast-note">The best of each day in each game KAST is counted on, given by HLstatsZ with its other awards (hlstats-awards.pl, each night)</p>
 <div class="kast-fields">
     <?= $tick('award_assists', 'KAST Assists', 'The most assists of the day (with the flash assists, when they are assists)') ?>
     <?= $tick('award_adr', 'KAST ADR', 'The best ADR of the day, where the hits are logged. Since the start: among the players on the ladder.') ?>

@@ -146,7 +146,7 @@ public OnPluginStart()
 	HookConVarChange(g_cvar_meleeoverride, OnCvarMeleeOverrideChange);
 	CreateConVar("superlogs_l4d_version", VERSION, NAME, FCVAR_SPONLY|FCVAR_REPLICATED|FCVAR_NOTIFY);
 		
-	if (GuessSDKVersion() != SOURCE_SDK_LEFT4DEAD)
+	if (GetEngineVersion() != Engine_Left4Dead)
 	{
 		g_bIsL4D2 = true;
 	}
@@ -481,9 +481,17 @@ public Event_Heal(Handle:event, const String:name[], bool:dontBroadcast)
 {
 	new player = GetClientOfUserId(GetEventInt(event, "userid"));
 	
-	if (player > 0 && player != GetClientOfUserId(GetEventInt(event, "subject")))
+	if (player > 0)
 	{
-		LogPlayerEvent(player, "triggered", "healed_teammate", true);
+		// (a first aid kit on a team mate, or on himself: the KAST plugin of HLstatsZ counts both)
+		if (player != GetClientOfUserId(GetEventInt(event, "subject")))
+		{
+			LogPlayerEvent(player, "triggered", "healed_teammate", true);
+		}
+		else
+		{
+			LogPlayerEvent(player, "triggered", "healed_self", true);
+		}
 	}
 }
 

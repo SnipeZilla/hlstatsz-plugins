@@ -78,14 +78,22 @@
 .kast-letter-title { margin: 2px 0 4px; font-weight: 700; }
 .kast-letter p { margin: 0; opacity: .85; }
 
+/* The players climbing the ladder: a chip each, with his rounds of those it takes */
+.kast-waiting { display: flex; flex-wrap: wrap; gap: 8px; }
+.kast-waiting > span { padding: 4px 10px; border-radius: 14px; background: var(--card-bg); border: var(--card-border); }
+.kast-waiting b { margin-left: 6px; opacity: .7; font-weight: 600; }
+
 /* The settings, in the admin panel */
-.kast-admin .kast-games-admin { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 18px; margin: 6px 0 10px; }
-.kast-admin .kast-game-admin { display: flex; flex-direction: column; gap: 3px; }
-.kast-admin .kast-server { margin-left: 22px; font-size: .92em; }
-.kast-admin .kast-server small { opacity: .6; }
-.kast-admin .kast-server-row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 14px; }
-.kast-admin .kast-loose { font-size: .92em; white-space: nowrap; }
-.kast-admin .kast-loose small { opacity: .6; }
+/* (the games, each with its servers: a server's name, then its two ticks in columns) */
+.kast-admin .kast-games-admin { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); gap: 14px 32px; margin: 8px 0 12px; align-items: start; }
+.kast-admin .kast-game-admin { display: flex; flex-direction: column; }
+.kast-admin .kast-game { padding: 2px 0 6px; }
+.kast-admin .kast-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 18px; padding: 6px 0 6px 26px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-size: .92em; }
+.kast-admin .kast-server-name { overflow-wrap: anywhere; }
+.kast-admin .kast-skip, .kast-admin .kast-loose { white-space: nowrap; }
+.kast-admin .kast-skip small, .kast-admin .kast-loose small { opacity: .65; }
+/* (a game KAST is not counted for: its servers are greyed) */
+.kast-admin .kast-game-admin:has(> .kast-game input:not(:checked)) .kast-server-row { opacity: .45; }
 .kast-admin .kast-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 22px; align-items: end; }
 .kast-admin .kast-fields label { display: flex; flex-direction: column; gap: 3px; }
 .kast-admin .kast-fields label > span { font-size: .85em; opacity: .8; }
@@ -93,11 +101,14 @@
 .kast-admin .kast-fields input[type="number"] { width: 110px; }
 .kast-admin .kast-danger { color: #e06c6c; }
 /* A tick that takes something away (a server not counted, every KAST erased): red when it is ticked */
-.kast-admin .kast-server input[type="checkbox"], .kast-admin .kast-danger input[type="checkbox"] { accent-color: #e06c6c; }
+.kast-admin .kast-skip input[type="checkbox"], .kast-admin .kast-danger input[type="checkbox"] { accent-color: #e06c6c; }
 .kast-admin .kast-bar { justify-content: flex-start; margin-top: 14px; }
 .kast-admin [data-tooltip] { cursor: help; border-bottom: 1px dotted currentColor; }
 
 @media (max-width: 600px) {
     .kast-row { grid-template-columns: 9.8em 1fr 3.6em; }
     .kast-row small { display: none; }
+    /* (a server's ticks under its name) */
+    .kast-admin .kast-server-row { grid-template-columns: auto auto 1fr; }
+    .kast-admin .kast-server-name { grid-column: 1 / -1; }
 }

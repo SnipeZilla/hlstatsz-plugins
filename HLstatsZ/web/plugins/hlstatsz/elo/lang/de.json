@@ -35,6 +35,7 @@
     "elo.d": "U",
     "elo.level": "Level {level}",
     "elo.medal": "Platz {rank} am Ende von Saison {n}",
+    "elo.medal.points": "+{points} Punkte",
     "elo.none": "In dieser Saison wurde noch kein Match gewertet.",
     "elo.none.matches": "Noch kein gewertetes Match in dieser Saison.",
     "elo.no.game": "Wähle ein Spiel:",
@@ -86,5 +87,6 @@
     "elo.rules.levels.from": "ab {elo}",
     "elo.rules.levels.range": "{from} bis {to}",
     "elo.rules.medals.title": "Medaillen",
-    "elo.rules.medals": "Am Ende einer Saison bekommen die drei besten Spieler ihrer Rangliste eine Medaille: Gold, Silber und Bronze. Sie bleibt auf ihrer Seite."
+    "elo.rules.medals": "Am Ende einer Saison bekommen die drei besten Spieler ihrer Rangliste eine Medaille: Gold, Silber und Bronze. Sie bleibt auf ihrer Seite.",
+    "elo.rules.medals.points": "Sie bekommen außerdem Ranglistenpunkte: {first}, {second} und {third}."
 }

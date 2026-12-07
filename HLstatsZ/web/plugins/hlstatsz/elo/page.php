@@ -36,7 +36,7 @@ $signed = fn($change) => '<span class="' . ($change > 0 ? 'elo-up' : ($change < 
 $when   = fn($time) => date('Y-m-d H:i', (int) $time);
 // The medal of the first three of a season that ended (medal.php), its tooltip saying where and when
 $medal  = require __DIR__ . '/medal.php';
-$prize  = fn($rank, $n) => $medal($rank, t('elo.medal', array('{rank}' => $rank, '{n}' => $n)));
+$prize  = fn($rank, $n, $points = 0) => $medal($rank, t('elo.medal', array('{rank}' => $rank, '{n}' => $n)) . ($points ? ' · ' . t('elo.medal.points', array('{points}' => nf($points))) : ''));
 
 // Without a game: the games, each with its ladder
 if (empty($game)) {
@@ -320,14 +320,14 @@ if ($view === 'player') {
     $past   = array();
     $medals = array();
     if (!$alone) {
-        $db->query("SELECT season, elo, matches, wins, draws, losses, peak FROM hlstats_Elo_Players WHERE playerId = $playerId AND game = '$g' ORDER BY season DESC");
+        $db->query("SELECT * FROM hlstats_Elo_Players WHERE playerId = $playerId AND game = '$g' ORDER BY season DESC");
         while ($row = $db->fetch_array()) {
             $past[] = $row;
         }
         foreach ($past as $row) {
             $n = (int) $row['season'];
             if ($n < $current && (int) $row['matches'] >= $placement && ($at = $rankIn($n, (int) $row['elo'])) <= 3) {
-                $medals[$n] = $prize($at, $n);
+                $medals[$n] = $prize($at, $n, (int) ($row['reward'] ?? 0));
             }
         }
     }
@@ -472,4 +472,5 @@ foreach ($levels as $i => $from_elo) {
     echo '<div>' . $badge($from_elo) . '<span>' . (isset($levels[$i + 1]) ? t('elo.rules.levels.range', array('{from}' => nf($from_elo), '{to}' => nf($levels[$i + 1] - 1))) : t('elo.rules.levels.from', array('{elo}' => nf($from_elo)))) . '</span></div>';
 }
 echo '</div><h2 class="elo-sub">' . t('elo.rules.medals.title') . '</h2><p class="elo-rule-medals"><span class="elo-medals">' . $medal(1) . $medal(2) . $medal(3) . '</span>'
-   . t('elo.rules.medals') . '</p></div>';
+   . t('elo.rules.medals') . (array_sum($rewards = array_map($number, array('reward_1', 'reward_2', 'reward_3')))
+        ? ' ' . t('elo.rules.medals.points', array('{first}' => nf($rewards[0]), '{second}' => nf($rewards[1]), '{third}' => nf($rewards[2]))) : '') . '</p></div>';

@@ -1,4 +1,4 @@
-# 🧩 Amxmodx, Sourcebans, CounterStrikeSharp
+# 🧩 Amxmodx, Sourcemod, CounterStrikeSharp
 The base plugins needs for HLstatsZ and your bans administration
 
 # 🧩 HLstatsZ Plugins
@@ -8,10 +8,10 @@ Keep your game servers light. HLstatsZ plugins do the heavy part in the [daemon]
 | Plugin | What it does | In-game plugin | Daemon | Website |
 |---|---|:-:|:-:|:-:|
 | **Advertisement** | All your server messages from one page: timed, welcome and event messages, for every server, a game or one server. Can ask for a minimum of hours in the game, your Steam group or a maximum ping. | — | ✅ | ✅ |
-| **ELO** | A FACEIT-like ladder for each game. Every map on a rated server is a match, and its teams win or lose ELO. Levels 1 to 10, placement matches, seasons. | — | ✅ | ✅ |
-| **KAST** | Round-by-round impact, not just frags: the rounds where a player got a Kill or an Assist, Survived or was Traded. With ADR, a ladder, the MVP of each map and daily awards. | — | ✅ | ✅ |
+| **ELO** | A FACEIT-like ladder for each game. Every map on a rated server is a match, and its teams win or lose ELO. Levels 1 to 10, placement matches, seasons. Option for Non-strict server (respawn server like tf2 SvS or L4D)| — | ✅ | ✅ |
+| **KAST** | Round-by-round impact, not just frags: the rounds where a player got a Kill or an Assist, Survived or was Traded. With ADR, a ladder, the MVP of each map and daily awards. Option for Non-strict server (respawn server like tf2 SvS or L4D with new superlogs-l4d.smx) | — | ✅ | ✅ |
 | **Matches** | Challenge another clan, or run a whole tournament on your servers. HLstatsZ reserves the server, changes the maps, keeps the score and writes the results: you just play. | ✅ | ✅ | ✅ |
-| **HLZBans** | The bans pages: SourceBans, SourceBans++ and AMXBans managed from HLstatsZ, without their websites. | ✅ | — | ✅ |
+| **HLZBans** | The bans pages: SourceBans, SourceBans++ and AMXBans managed from HLstatsZ, without their websites. Same as v2.x but as a plugin now| ✅ | — | ✅ |
 
 **Install.** Daemon: put the `.plib` file in `plugins/hlstatsz/`, next to `hlstats.pl`, and restart HLstatsZ. Website: copy the plugin's folder to `plugins/hlstatsz/` of [HLstatsZ Web](https://github.com/SnipeZilla/hlstatsz-web), then switch it on in *Admin › Plugins › Manage Plugins*. In-game plugins are in `amxmodx/`, `sourcemod/` and `CounterStrikeSharp/`.
 
@@ -19,7 +19,7 @@ Keep your game servers light. HLstatsZ plugins do the heavy part in the [daemon]
 
 ## 🤖 Build one with AI
 
-HLstatsZ is a bare ranking system on purpose: kills, points, awards. Everything else is a plugin, and the two guides above describe every hook and function. Give them to an AI assistant with what you want, and it can write the plugin for you. Copy this prompt, and put your idea on its last line:
+HLstatsZ is a bare ranking system on purpose: kills, points, awards. Everything else is a plugin, and the two guides above describe every hook and function. Give them to an AI assistant with what you want, and it can write the plugin for you. Copy this prompt, and fill in its last two lines:
 
 ```text
 Write a plugin for HLstatsZ, the game server statistics system.
@@ -32,35 +32,52 @@ The plugins in the same folders (Elo, Kast, Advertisement, Match) are working ex
 
 Rules to keep:
 1. Work from the logs. No plugin on the game server, unless the log really lacks what you need.
-2. Daemon side: its own package (HLZ::Plugin::YourPlugin), HLZ::plugin(name, version, api => 1) first,
-   the file ends with 1; Website side: plugin.json with "api": 1 and "daemon": "YourPlugin.plib", and
-   every PHP file starts with the IN_HLSTATS line of the guide.
-3. If your plugin counts anything, count what HLstatsZ counts. The "counted" hooks (kill_counted,
+2. One name for everything: YourPlugin.plib, the folder yourplugin/ (lowercase letters, digits and _,
+   2 to 16 characters), codes yourplugin_..., strings yourplugin.<name>, CSS classes yourplugin-...
+   Never use a word that ad and tracker blockers look for in a name of a folder, file, CSS class or
+   id: ads, ad, adv, advert, banner, popup, sponsor, promo, track, analytics, bots... A blocker in the
+   browser of a visitor or an admin blocks the files of that folder or hides that element, and the
+   page breaks for him alone. Pick another word: "autobots", not "bots"; "notices", not "ads".
+3. Daemon side: its own package (HLZ::Plugin::YourPlugin), HLZ::plugin(name, version, api => 1) first,
+   the file ends with 1; Website side: plugin.json with "api": 1, and "daemon": "YourPlugin.plib" when
+   it has a daemon side; every PHP file starts with the IN_HLSTATS line of the guide.
+4. If your plugin counts anything, count what HLstatsZ counts. The "counted" hooks (kill_counted,
    teamkill_counted, suicide_counted, points) are fired only when the daemon counted it. From a raw
    hook (kill, line, world_action), ask the daemon first:
    return if HLZ::not_counted($e->{server}, $e->{killer}, $e->{victim});
-4. Bots are players in the hooks: check is_bot. Never rank, reward or store a bot unless I ask for it.
-5. Database: your tables are named hlstats_<YourPlugin>_..., InnoDB, utf8mb4, utf8mb4_general_ci.
+5. Bots are players in the hooks: check is_bot. Never rank, reward or store a bot unless I ask for it.
+6. Database: your tables are named hlstats_<YourPlugin>_..., InnoDB, utf8mb4, utf8mb4_general_ci.
    One side creates them, in numbered steps (HLZ::db_update, or update.php) that can run twice
-   without harm. Never write a table of HLstatsZ: points go through HLZ::give_points().
-6. Settings are declared once, in HLZ::plugin(settings => { name => [default, least, most] }): no
+   without harm. A later change is a new step, never an edit of a step that has run: that is how a
+   site that has the plugin gets it, by itself (the daemon when it loads the plugin, the website
+   when the admin opens Manage Plugins). Never write a table of HLstatsZ: points go through
+   HLZ::give_points().
+7. Settings are declared once, in HLZ::plugin(settings => { name => [default, least, most] }): no
    default and no bound anywhere else, on either side. The daemon reads them with HLZ::settings(), the
    website with pluginSetting(), pluginSettingInput() and pluginSettingsSave().
-7. Keep the daemon fast. It handles one log line at a time and waits for you: no sleep, no query for
+8. Keep the daemon fast. It handles one log line at a time and waits for you: no sleep, no query for
    every kill. Count in memory, write from a timer and at shutdown, take the settings from
    HLZ::settings(\&code), which is called when they change, and use HLZ::http_get() and HLZ::ask(),
    which do not wait.
-8. Keep what you count by server ($e->{addr}), and clean it at map_change, player_leave, server_down.
-9. Awards and actions carry the name of the plugin in their code (yourplugin_mvp). Icons are .svg
-   files in awards/ of the website folder.
-10. Website: escape everything you print, protect each form with the token of the guide, put every
-    text in lang/us.json, and style with the classes of the site so that every theme fits.
-11. When something keeps the plugin from working, tell the admin with HLZ::problem(), in one sentence
+9. Keep what you count by server ($e->{addr}), and clean it at map_change, player_leave, server_down.
+10. Awards and actions carry the name of the plugin in their code (yourplugin_mvp). Icons are .svg
+    files in awards/ of the website folder, ribbons in ribbons/.
+11. Website: escape everything you print, protect each form with the token of the guide, and style
+    with the classes of the site so that every theme fits.
+12. Languages are for the public side only: what players see (page.php, player.php, standing.php,
+    script.js) takes every text from lang/us.json, in English, and from lang/<code>.json for each
+    language I give below, with the same keys (yourplugin.<name>). The admin page (admin.php) is in
+    English, its texts written in the page: none of them in lang/, and no lang/ folder at all when the
+    plugin has no public page.
+13. When something keeps the plugin from working, tell the admin with HLZ::problem(), in one sentence
     that says what to do.
+14. A page about one game ("game": true) has a games.php that returns the games it is for: without
+    it, its link is in the Hub menu of every game.
 
 Give me the files in the layout of the repository, version 1.0.0, with a short README: what it does,
 how to install it, its settings, and what you could not test.
 
+Languages: us and <your language: al, br, de, es, fr, mx, ru, or all of them>
 What I want: <describe your plugin here>
 ```
 

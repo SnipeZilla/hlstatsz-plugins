@@ -91,4 +91,13 @@ return array(
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
     ),
 
+    // reward: the points of the ranking a player got for his place in a season when it ended (Elo.plib gives them
+    // once). Unless it is there already: added by hand.
+    2 => function ($db) {
+        $there = $db->query("SHOW COLUMNS FROM hlstats_Elo_Players LIKE 'reward'");
+        if (!$db->num_rows($there)) {
+            $db->query("ALTER TABLE hlstats_Elo_Players ADD reward int unsigned NOT NULL DEFAULT 0 AFTER lastMatch");
+        }
+    },
+
 );

@@ -35,6 +35,7 @@
     "elo.d": "E",
     "elo.level": "Nivel {level}",
     "elo.medal": "Puesto {rank} al final de la temporada {n}",
+    "elo.medal.points": "+{points} puntos",
     "elo.none": "Todavía no se ha jugado ninguna partida clasificatoria esta temporada.",
     "elo.none.matches": "Aún no hay partidas clasificatorias esta temporada.",
     "elo.no.game": "Elige un juego:",
@@ -86,5 +87,6 @@
     "elo.rules.levels.from": "{elo} o más",
     "elo.rules.levels.range": "{from} a {to}",
     "elo.rules.medals.title": "Medallas",
-    "elo.rules.medals": "Al terminar una temporada, los tres mejores jugadores de su clasificación reciben una medalla: oro, plata y bronce. Se queda en su página."
+    "elo.rules.medals": "Al terminar una temporada, los tres mejores jugadores de su clasificación reciben una medalla: oro, plata y bronce. Se queda en su página.",
+    "elo.rules.medals.points": "También reciben puntos de clasificación: {first}, {second} y {third}."
 }

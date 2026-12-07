@@ -35,6 +35,7 @@
     "elo.d": "D",
     "elo.level": "Level {level}",
     "elo.medal": "#{rank} at the end of season {n}",
+    "elo.medal.points": "+{points} points",
     "elo.none": "No match has been rated in this season yet.",
     "elo.none.matches": "No rated match in this season yet.",
     "elo.no.game": "Choose a game:",
@@ -86,5 +87,6 @@
     "elo.rules.levels.from": "{elo} and more",
     "elo.rules.levels.range": "{from} to {to}",
     "elo.rules.medals.title": "Medals",
-    "elo.rules.medals": "When a season ends, the three best players of its ladder get a medal: gold, silver and bronze. It stays on their page."
+    "elo.rules.medals": "When a season ends, the three best players of its ladder get a medal: gold, silver and bronze. It stays on their page.",
+    "elo.rules.medals.points": "They also get points of the ranking: {first}, {second} and {third}."
 }

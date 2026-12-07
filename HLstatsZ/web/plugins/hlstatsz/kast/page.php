@@ -125,6 +125,29 @@ if ($view === 'ladder') {
     while ($row = $db->fetch_array()) {
         $rows[] = $row;
     }
+    // The players climbing the ladder: rounds in it, fewer than it takes. Under the table (not with the table alone).
+    $climbing = '';
+    if (!$alone && $min > 1) {
+        $played = $recent
+            ? "(SELECT playerId, SUM(rounds) AS rounds FROM hlstats_Kast_Daily
+                 WHERE game = '$g' AND day >= CURDATE() - INTERVAL " . ($days - 1) . " DAY
+                 GROUP BY playerId HAVING SUM(rounds) BETWEEN 1 AND " . ($min - 1) . ") AS l"
+            : "(SELECT playerId, rounds FROM hlstats_Kast_Players WHERE game = '$g' AND rounds BETWEEN 1 AND " . ($min - 1) . ") AS l";
+        $db->query("
+            SELECT l.playerId, l.rounds, p.lastName, p.flag, p.country
+            FROM $played JOIN hlstats_Players AS p ON p.playerId = l.playerId AND p.hideranking = 0
+            ORDER BY l.rounds DESC, p.lastName ASC
+            LIMIT 200
+        ");
+        while ($row = $db->fetch_array()) {
+            $climbing .= '<span>' . $player($row) . ' <b>' . t('kast.climbing.of', array('{n}' => (int) $row['rounds'], '{of}' => $min)) . '</b></span>';
+        }
+        if ($climbing !== '') {
+            // (with the ladder, its note says how many rounds it takes)
+            $climbing = '<h2 class="kast-sub">' . t('kast.climbing') . '</h2>' . ($rows ? '' : '<p class="kast-note">' . t('kast.climbing.note', array('{n}' => $min)) . '</p>')
+                      . '<div class="kast-waiting">' . $climbing . '</div>';
+        }
+    }
 
     if (!$alone) {
         printSectionTitle(t('kast.title') . ' &middot; ' . $h($recent ? t('kast.period.days', array('{n}' => $days)) : t('kast.period.all')));
@@ -138,7 +161,7 @@ if ($view === 'ladder') {
         echo '</div>';
     }
     if (!$rows) {
-        echo '<p class="kast-empty">' . t('kast.empty', array('{n}' => $min)) . '</p>' . ($alone ? '' : '</div>');
+        echo ($climbing === '' ? '<p class="kast-empty">' . t('kast.empty', array('{n}' => $min)) . '</p>' : '') . ($alone ? '' : $climbing . '</div>');
         return;
     }
 
@@ -179,7 +202,7 @@ if ($view === 'ladder') {
     }
     echo '</table></div>' . Pagination($total, $pageNo, 50, 'page', true, $box) . ($alone ? '' : '</div>');
     if (!$alone) {
-        echo '<p class="kast-note kast-foot">' . t('kast.ladder.note', array('{n}' => $min)) . '</p></div>';
+        echo '<p class="kast-note kast-foot">' . t('kast.ladder.note', array('{n}' => $min)) . '</p>' . $climbing . '</div>';
     }
     return;
 }

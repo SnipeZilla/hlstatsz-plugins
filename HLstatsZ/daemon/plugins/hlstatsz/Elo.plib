@@ -49,10 +49,13 @@ HLZ::plugin(
         kills         => [1, 0, 1],         # no rounds: more kills wins
         points        => [25, 5, 100],      # what two teams of the same ELO play for
         placement     => [10, 0, 100],      # the first matches of a season, which count double
-        season_months => [0, 0, 12],        # a season starts every so many months (0: never)
+        season_months => [4, 0, 12],        # a season starts every so many months (0: never)
         season_keep   => [50, 0, 100],      # percent of his distance from 1,000 a player keeps in a new season
         say           => [1, 0, 1],         # tell the players in game
         awards        => [1, 0, 1],         # ELO Gold, Silver and Bronze for the first three of a season
+        reward_1      => [1000, 0, 10000],  # points of the ranking for the first of a season when it ends (0: none),
+        reward_2      => [750, 0, 10000],   #   the second
+        reward_3      => [500, 0, 10000],   #   and the third
         bot_elo       => [1000, 100, 3000], # not strict: the ELO of a team of bots
     },
 );
@@ -97,6 +100,7 @@ my $on = 0;              # switched on on the website, with its tables
 my %set;                 # the settings
 my %loose;               # serverId => 1: a rated server that is not strict (the setting loose)
 my $wide = 0;            # its tables have what a match that is not strict needs (the website made them so)
+my $paid = 0;            # ... and what each of the first three of a season got (reward): the points are given once
 my %rated;               # serverId => 1: the rated servers
 my %awarded;             # code of a game => 1: it has the awards of a season (see add_awards())
 my %sides;               # code of a game => { name of a team, in small letters => 1 }: the teams a player plays on
@@ -166,6 +170,13 @@ sub refresh
         if (%loose && !$wide) {
             %loose   = ();
             $problem = '"Non-strict" is ticked for a server, and the tables of ELO lack its columns (mode, bots, place): install the plugin again from Admin > Plugins > Manage Plugins on the website. It rates strictly until then';
+            say_once($problem);
+        }
+
+        # (the points of the first three of a season: the tables keep them, so they are given once)
+        $paid = defined &HLZ::has_column && HLZ::has_column('hlstats_Elo_Players', 'reward') ? 1 : 0;
+        if (!$paid && grep { $set{"reward_$_"} } 1 .. 3) {
+            $problem = 'the tables of ELO lack the column of the points of a season (reward): open Admin > Plugins > Manage Plugins on the website, which adds it. No points are given until then';
             say_once($problem);
         }
 
@@ -272,17 +283,20 @@ sub seasons
 #
 # void podium (int season, bool again)
 #
-# A season is over: in each game, its first three get their award, ELO Gold, Silver and Bronze, with their ELO. The
-# same players as the medals of the website: the rank of a player is as many as have more ELO on the ladder of that
-# season, and one (two with the same ELO have the same rank, and the same award). The day of the awards is the last
-# of the season. A game where nobody is on that ladder: nobody holds its awards any more. Given again (again: when
-# the daemon starts), they are the same, and only said at DebugLevel 3.
+# A season is over: in each game, its first three get their award, ELO Gold, Silver and Bronze, with their ELO, and
+# the points of the ranking the admin set for their place (reward()). The same players as the medals of the website:
+# the rank of a player is as many as have more ELO on the ladder of that season, and one (two with the same ELO have
+# the same rank, the same award and the same points). The day of the awards is the last of the season. A game where
+# nobody is on that ladder: nobody holds its awards any more. Given again (again: when the daemon starts), the awards
+# are the same and the points are not given twice; it is only said at DebugLevel 3.
 #
 
 sub podium
 {
     my ($n, $again) = @_;
-    return unless $set{awards} && defined &HLZ::give_award;
+    my $awards = $set{awards} && defined &HLZ::give_award;
+    my $points = $paid && !HLZ::importing() && (grep { $set{"reward_$_"} } 1 .. 3) ? 1 : 0;
+    return unless $awards || $points;
     my $sth = HLZ::query("SELECT startTime FROM hlstats_Elo_Seasons WHERE season = ?", $n + 1) or return;
     my ($next) = $sth->fetchrow_array;
     $sth->finish;
@@ -305,7 +319,7 @@ sub podium
         $sth->finish;
         $sth = HLZ::query("SELECT e.playerId, e.elo, p.lastName $ladder AND e.elo >= ? ORDER BY e.elo DESC, e.playerId", $game, $n, $set{placement},
             defined $third ? $third : 0) or next;
-        my (%place, @said);
+        my (%place, @first);
         my ($i, $rank, $last) = (0, 0, undef);
         while (my ($playerid, $elo, $name) = $sth->fetchrow_array) {
             $i++;
@@ -313,16 +327,44 @@ sub podium
             $last = $elo;
             next if $rank > 3;
             push @{ $place{$rank} }, [ $playerid, $elo ];
-            push @said, "$PODIUM[$rank - 1][1] to " . (defined $name ? $name : $playerid) . " ($elo)";
+            push @first, [ $rank, $playerid, $elo, defined $name ? $name : $playerid ];
         }
         $sth->finish;
-        foreach my $rank (1 .. 3) {
-            my ($code, $award) = @{ $PODIUM[$rank - 1] };
-            HLZ::give_award($game, $code, $place{$rank} || [], name => $award, verb => $PODIUM_VERB, time => $next - 1);
+        if ($awards) {
+            foreach my $rank (1 .. 3) {
+                my ($code, $award) = @{ $PODIUM[$rank - 1] };
+                HLZ::give_award($game, $code, $place{$rank} || [], name => $award, verb => $PODIUM_VERB, time => $next - 1);
+            }
         }
-        HLZ::log("season $n is over in $game: " . join(', ', @said), $again ? 3 : 1) if @said;
+        my $gave = 0;
+        my @said = map {
+            my ($at, $playerid, $elo, $name) = @$_;
+            my $got = $points ? reward($game, $n, $at, $playerid) : 0;
+            $gave += $got;
+            "$PODIUM[$at - 1][1] to $name ($elo" . ($got ? ", $got points" : '') . ')';
+        } @first;
+        HLZ::log("season $n is over in $game: " . join(', ', @said), $again && !$gave ? 3 : 1) if @said;
     }
     return;
+}
+
+#
+# int reward (string game, int season, int rank, int playerid)
+#
+# The points of the ranking of HLstatsZ for a player of the first three of a season that is over, as many as the admin
+# set for his place (reward_1, reward_2, reward_3): given once, his line of that season keeps them (reward). Returns
+# them; 0 when he got them before, or his place gets none.
+#
+
+sub reward
+{
+    my ($game, $n, $rank, $playerid) = @_;
+    my $points = $set{"reward_$rank"} or return 0;
+    my $rows = HLZ::execute("UPDATE hlstats_Elo_Players SET reward = ? WHERE playerId = ? AND game = ? AND season = ? AND reward = 0",
+        $points, $playerid, $game, $n);
+    return 0 unless $rows && $rows > 0;
+    HLZ::give_points($playerid, $points);
+    return $points + 0;
 }
 
 #
