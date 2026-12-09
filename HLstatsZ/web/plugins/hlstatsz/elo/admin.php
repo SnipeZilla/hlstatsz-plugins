@@ -156,7 +156,7 @@ echo $game !== null ? '</div>' : '';
 <div class="elo-fields">
     <?= $field('points', 'An even match', 'What two teams of the same ELO play for. More for beating a stronger team, less for a weaker one.', 'points') ?>
     <?= $field('placement', 'Placement matches', 'The first matches of a season: they count double, and the ELO shows when they are played. 0: none.', '') ?>
-    <?= $tick('say', 'Tell the players in game', 'Each player who played a match is told what it did when he joins a team again (on the next map): the score, and his ELO. And a player who types elo in the chat is told his ELO.') ?>
+    <?= $tick('say', 'Tell the players in game', 'Each player who played a match is told what it did when it ends: the score, and his ELO. And a player who types elo in the chat is told his ELO.') ?>
 </div>
 </div>
 
