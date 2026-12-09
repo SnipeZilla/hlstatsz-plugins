@@ -21,8 +21,8 @@
 # for the players who won one 5, 10 and 25 times.
 #
 # Strict, as it is counted in Counter-Strike: a round has a start and an end, and each player one life in it. Or not,
-# on the servers the admin says so of (the setting loose), for any game with two sides: where the players come back,
-# each life is a round, and a round needs no end. See came_back().
+# for any game with two sides: where the players come back, each life is a round, and a round needs no end. See
+# came_back(). Nothing to set: what the game does says which (loose_on()).
 #
 # What it tells the other plugins:
 #   Kast.round   a round was counted. players: a list of hashes, playerid, steamid, name, team, kast, k, a, s, t
@@ -40,7 +40,7 @@ use POSIX ();
 
 HLZ::plugin(
     name        => 'Kast',
-    version     => '1.0.1',
+    version     => '1.0.2',
     api         => 1,
     author      => 'SnipeZilla',
     description => 'KAST: the share of his rounds in which a player got a kill or an assist, survived, or was traded. With ADR, trades and the MVP of each map',
@@ -53,10 +53,9 @@ HLZ::plugin(
         flash         => [1, 0, 1],       # a flash assist is an assist
         mvp           => [1, 0, 1],       # the MVP of each map
         mvp_rounds    => [12, 1, 100],    # rounds a player played on the map to be its MVP
-        mvp_players   => [4, 2, 64],      # players who played that many rounds, for a map to have an MVP
         mvp_kast      => [70, 0, 100],    # the KAST the MVP needs at least
         mvp_adr       => [50, 0, 500],    # the ADR the MVP needs at least, where the hits are logged
-        points        => [25, 0, 100],    # points of the ranking for the MVP
+        points        => [5, 0, 100],     # points of the ranking for the MVP
         say           => [1, 0, 1],       # tell the players: the MVP, and !kast
         summary       => [1, 0, 1],       # tell each player his KAST of the map when it ends
         min_rounds    => [50, 1, 100000], # rounds to be on the ladder
@@ -80,11 +79,12 @@ my $REFRESH = 60;
 my $TICK    = 15;
 # A player who takes a side this many seconds after the round started still plays it (Counter-Strike lets him spawn)
 my $JOIN_GRACE = 20;
-# The games KAST is counted for when the admin did not choose them: those of these real games (hlstats_Games)
+# The real games (hlstats_Games) of rounds where each player has one life, Counter-Strike: KAST is counted for them
+# when the admin did not choose the games, and it is strict there (see loose_on())
 my %ROUND_GAMES = map { $_ => 1 } qw(cstrike czero css csgo cs2 csp);
 # The real games where a player who joins a side after the start of a round waits for the next one
 my %LATE_SPAWN_NONE = map { $_ => 1 } qw(csgo cs2);
-# Not strict (a server of the setting loose). The real games that are known to say when a round starts: in the
+# Not strict (see loose_on()). The real games that are known to say when a round starts: in the
 # others one starts with the first hit or kill, until they say it too. What says that a round is over, and that one
 # starts, in any game (also the parts of a round of Team Fortress 2); a team action that says the team won it.
 # Nothing is counted for $BETWEEN seconds after the end of a round, unless the next one starts first. Where the
@@ -173,7 +173,6 @@ my %set;                 # the settings
 my %games;               # code of a game => 1: KAST is counted for it
 my %real;                # code of a game => its real game (hlstats_Games.realgame)
 my %skip;                # serverId => 1: a server it is not counted on
-my %loose;               # serverId => 1: a server it is not strict on (the setting loose: see came_back())
 my %awarded;             # code of a game => 1: it has the action and the award of the MVP (see add_awards())
 my %sides;               # code of a game => { name of a team, in small letters => 1 }: the teams a player plays on
 my %srv;                 # "ip:port" => what is known of a server it is counted on (see server_of())
@@ -252,7 +251,6 @@ sub refresh
         $games{$_} = 1 foreach grep { /^[A-Za-z0-9_]{1,32}\z/ } split /,/, $option->{games};
     }
     %skip = map { $_ => 1 } grep { /^\d{1,10}\z/ } split /,/, (defined $option->{skip} ? $option->{skip} : '');
-    %loose = map { $_ => 1 } grep { /^\d{1,10}\z/ } split /,/, (defined $option->{loose} ? $option->{loose} : '');
     %sides = ();
     if (my $sth = HLZ::query("SELECT game, code FROM hlstats_Teams WHERE hidden = '0'")) {
         while (my ($game, $code) = $sth->fetchrow_array) {
@@ -386,30 +384,22 @@ sub say_once
 # void report ()
 #
 # What keeps the plugin from counting all of it, for the admin (Manage Plugins on the website): the servers whose hits
-# are not logged (no assists, no ADR there), those of a game mode where the players come back in a round or of a game
-# that does not say when a round ends (and what counts them: the setting loose), and those it is not strict on where
-# every player is on his own. Short: the website keeps 255 letters of it.
+# are not logged (no assists, no ADR there), and those where every player is on his own while the players come back
+# in a round (loose_on()). Short: the website keeps 255 letters of it.
 #
 
 sub report
 {
-    my (@hits, @respawn, @endless, @alone);
+    my (@hits, @alone);
     foreach my $addr (sort keys %srv) {
         my $s = $srv{$addr};
         my $server = HLZ::server($addr) or next;
         my $name = defined $server->{name} && $server->{name} ne '' ? $server->{name} : $addr;
         push @hits, $name if $s->{no_hits};
-        # (seen while it was strict there: its lives are counted since the admin ticked "Non-strict")
-        push @respawn, $name if $s->{respawn} && !loose_on($server);
-        push @endless, $name if $s->{no_end} && !$s->{respawn} && !loose_on($server);
         push @alone, $name if loose_on($server) && alone($server);
     }
     my @problem;
     push @problem, 'no hits in the log of ' . join(', ', @hits) . ': set mp_logdetail 3 there for the assists and the ADR' if @hits;
-    push @problem, 'players come back in a round on ' . join(', ', @respawn) . ': its rounds are not counted' if @respawn;
-    push @problem, 'the game does not say when a round ends on ' . join(', ', @endless) . ': nothing is counted there' if @endless;
-    # (what counts them: said once, for both)
-    $problem[-1] .= ' (tick "Non-strict" on such a server in the settings of KAST: each life is counted)' if @respawn || @endless;
     push @problem, 'every player is on his own on ' . join(', ', @alone) . ' (Game Type deathmatch): KAST is of two teams, nothing is counted there' if @alone;
     HLZ::problem(join('; ', @problem));
     return;
@@ -422,11 +412,25 @@ sub counted
     return $on && $server && $games{ defined $server->{game} ? $server->{game} : '' } && !$skip{ $server->{id} || 0 } ? 1 : 0;
 }
 
-# Whether KAST is not strict on a server: the admin said so of it (the setting loose)
+#
+# bool loose_on (object server)
+#
+# Whether KAST is not strict on a server: the players come back in a round there, and each life is a round (see
+# came_back()). What the game does says it, nothing to set:
+#   - a game of rounds where each player has one life (Counter-Strike, %ROUND_GAMES) is strict, unless its game mode
+#     shows otherwise on that server: a player came back in a round (a deathmatch, see died()), or its rounds do not
+#     end (see world_action()). Strict again once a round is played to its end there (round_end());
+#   - any other game is not strict. Where nobody comes back in a round, it is counted the same (see came_back()).
+#
+
 sub loose_on
 {
     my ($server) = @_;
-    return $server && $loose{ $server->{id} || 0 } ? 1 : 0;
+    return 0 unless $server;
+    my $game = defined $server->{game} ? $server->{game} : '';
+    return 1 unless $ROUND_GAMES{ $real{$game} || lc $game };
+    my $s = $srv{"$server->{address}:$server->{port}"} or return 0;
+    return $s->{respawn} || $s->{no_end} ? 1 : 0;
 }
 
 # Not strict: whether every player is on his own on a server, whatever his team (its game type is deathmatch: a kill
@@ -527,7 +531,7 @@ sub key_of
 #             who has an assist on it)
 #   hits      hits logged in it
 #   void      why it is not counted, when it is not
-#   loose     not strict (a server of the setting loose, when it started): the players can come back in it. Then also:
+#   loose     not strict (loose_on(), when it started): the players can come back in it. Then also:
 #   dead      the lives that ended in it and are not counted yet, in their order; sides: the sides that played it
 #   respawned 1 once a player came back in it: from then on each life is counted on its own (see came_back())
 #
@@ -775,7 +779,7 @@ sub world_action
         my $r = $s->{round};
         if ($r && ($r->{hits} || $r->{kills} || @{ $r->{deaths} })) {
             void($s, 'a round started before the last one ended');
-            # (again and again: a game that does not say "Round_End", Team Fortress 2. The admin is told.)
+            # (again and again: a game that does not say "Round_End". It is not strict there from now on: loose_on().)
             if (++$s->{unended} >= 3 && !$s->{no_end}) {
                 $s->{no_end} = 1;
                 report();
@@ -1005,11 +1009,12 @@ sub died
         $p->{gone} = 1;
         return 0;
     }
+    # (from the next round on, each life is a round there: loose_on())
     unless ($s->{respawn}) {
         $s->{respawn} = 1;
         report();
     }
-    void($s, "players came back in it: a game mode where they do");
+    void($s, "players came back in it: a game mode where they do, each life is counted from the next round");
     return 0;
 }
 
@@ -1848,10 +1853,11 @@ sub map_changed
 #
 # void finish_map (hashref server state, object server, int time, bool now)
 #
-# The map is over: its MVP is the player with the best KAST among those who played enough of its rounds, when enough
-# of them did, and he has the KAST (and the ADR, where the hits are logged) the admin asks for. Ties: the better ADR,
-# then more kills. Written, given his points, and told to the other plugins; told in game now (the end of a match,
-# the players see the scores) or when the next map has started.
+# The map is over: its MVP is the player with the best KAST among those who played enough of its rounds, when two of
+# them did at least (its rounds counted while the server had its MinPlayers), and he has the KAST (and the ADR,
+# where the hits are logged) the admin asks for. Ties: the better ADR, then more kills. Written, given his points,
+# and told to the other plugins; told in game now (the end of a match, the players see the scores) or when the next
+# map has started.
 #
 
 sub finish_map
@@ -1872,7 +1878,7 @@ sub finish_map
         # it) the best have the fewest: there it is that many kills, assists and deaths together.
         my $enough = $m->{lives} ? sub { $_[0]{kills} + $_[0]{assists} + $_[0]{deaths} } : sub { $_[0]{rounds} };
         my @able = grep { $enough->($_) >= $set{mvp_rounds} } @players;
-        if (@able >= $set{mvp_players}) {
+        if (@able >= 2) {
             ($mvp) = sort {
                 $b->{kast} * $a->{rounds} <=> $a->{kast} * $b->{rounds}
                 || ($adr->($b) || 0) <=> ($adr->($a) || 0)

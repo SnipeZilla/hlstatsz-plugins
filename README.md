@@ -8,10 +8,10 @@ Keep your game servers light. HLstatsZ plugins do the heavy part in the [daemon]
 | Plugin | What it does | In-game plugin | Daemon | Website |
 |---|---|:-:|:-:|:-:|
 | **Advertisement** | All your server messages from one page: timed, welcome and event messages, for every server, a game or one server. Can ask for a minimum of hours in the game, your Steam group or a maximum ping. | — | ✅ | ✅ |
-| **ELO** | A FACEIT-like ladder for each game. Every map on a rated server is a match, and its teams win or lose ELO. Levels 1 to 10, placement matches, seasons. Option for Non-strict server (respawn server like tf2 SvS or L4D), against bots too with IgnoreBots -1| — | ✅ | ✅ |
-| **KAST** | Round-by-round impact, not just frags: the rounds where a player got a Kill or an Assist, Survived or was Traded. With ADR, a ladder, the MVP of each map and daily awards. Option for Non-strict server (respawn server like tf2 SvS or L4D with new superlogs-l4d.smx), against bots too with IgnoreBots -1 | — | ✅ | ✅ |
+| **ELO** | A FACEIT-like ladder for each game. Every map on a rated server is a match, and its teams win or lose ELO. Levels 1 to 10, placement matches, seasons. | — | ✅ | ✅ |
+| **KAST** | Round-by-round impact, not just frags: the rounds where a player got a Kill or an Assist, Survived or was Traded. With ADR, a ladder, the MVP of each map and daily awards. | — | ✅ | ✅ |
 | **Matches** | Challenge another clan, or run a whole tournament on your servers. HLstatsZ reserves the server, changes the maps, keeps the score and writes the results: you just play. | ✅ | ✅ | ✅ |
-| **HLZBans** | The bans pages: SourceBans, SourceBans++ and AMXBans managed from HLstatsZ, without their websites. Same as v2.x but as a plugin now| ✅ | — | ✅ |
+| **HLZBans** | The bans pages: SourceBans, SourceBans++ and AMXBans managed from HLstatsZ, without their websites. | ✅ | — | ✅ |
 
 **Install.** Daemon: put the `.plib` file in `plugins/hlstatsz/`, next to `hlstats.pl`, and restart HLstatsZ. Website: copy the plugin's folder to `plugins/hlstatsz/` of [HLstatsZ Web](https://github.com/SnipeZilla/hlstatsz-web), then switch it on in *Admin › Plugins › Manage Plugins*. In-game plugins are in `amxmodx/`, `sourcemod/` and `CounterStrikeSharp/`.
 

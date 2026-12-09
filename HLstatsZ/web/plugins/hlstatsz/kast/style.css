@@ -84,14 +84,14 @@
 .kast-waiting b { margin-left: 6px; opacity: .7; font-weight: 600; }
 
 /* The settings, in the admin panel */
-/* (the games, each with its servers: a server's name, then its two ticks in columns) */
+/* (the games, each with its servers: a server's name, then its tick in columns) */
 .kast-admin .kast-games-admin { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); gap: 14px 32px; margin: 8px 0 12px; align-items: start; }
 .kast-admin .kast-game-admin { display: flex; flex-direction: column; }
 .kast-admin .kast-game { padding: 2px 0 6px; }
-.kast-admin .kast-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 18px; padding: 6px 0 6px 26px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-size: .92em; }
+.kast-admin .kast-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 18px; padding: 6px 0 6px 26px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-size: .92em; }
 .kast-admin .kast-server-name { overflow-wrap: anywhere; }
-.kast-admin .kast-skip, .kast-admin .kast-loose { white-space: nowrap; }
-.kast-admin .kast-skip small, .kast-admin .kast-loose small { opacity: .65; }
+.kast-admin .kast-skip { white-space: nowrap; }
+.kast-admin .kast-skip small { opacity: .65; }
 /* (a game KAST is not counted for: its servers are greyed) */
 .kast-admin .kast-game-admin:has(> .kast-game input:not(:checked)) .kast-server-row { opacity: .45; }
 .kast-admin .kast-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 22px; align-items: end; }
@@ -108,7 +108,7 @@
 @media (max-width: 600px) {
     .kast-row { grid-template-columns: 9.8em 1fr 3.6em; }
     .kast-row small { display: none; }
-    /* (a server's ticks under its name) */
-    .kast-admin .kast-server-row { grid-template-columns: auto auto 1fr; }
+    /* (a server's tick under its name) */
+    .kast-admin .kast-server-row { grid-template-columns: auto 1fr; }
     .kast-admin .kast-server-name { grid-column: 1 / -1; }
 }

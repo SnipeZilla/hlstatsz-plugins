@@ -50,7 +50,7 @@ return array(
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci",
 
         // mode: 0 two teams, 1 every player on his own (a map without teams). bots: the team that is one of bots
-        // (1 or 2) in a match of two teams, how many bots played it in one without teams (the setting loose).
+        // (1 or 2) in a match of two teams, how many bots played it in one without teams (where the bots count).
         "CREATE TABLE IF NOT EXISTS hlstats_Elo_Matches (
             id int unsigned NOT NULL AUTO_INCREMENT,
             game varchar(32) NOT NULL,

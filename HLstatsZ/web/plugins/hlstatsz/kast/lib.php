@@ -30,6 +30,16 @@ function kastSetting($plugin, $key)
 }
 
 /**
+ * The real games of rounds where each player has one life, Counter-Strike: KAST is counted for them until the admin
+ * chooses its games, and it is strict there. In any other game the players come back in a round, and each life is a
+ * round. The same in Kast.plib (%ROUND_GAMES, loose_on()).
+ */
+function kastRoundGames()
+{
+    return array('cstrike', 'czero', 'css', 'csgo', 'cs2', 'csp');
+}
+
+/**
  * The codes of the games KAST is counted for: the admin's choice, or those of the round games (Counter-Strike) until
  * he chose. The same in Kast.plib.
  */
@@ -43,35 +53,11 @@ function kastGames($plugin)
     $games = array();
     $db->query("SELECT code, realgame FROM hlstats_Games");
     while ($row = $db->fetch_row()) {
-        if (in_array(strtolower((string) $row[1]), array('cstrike', 'czero', 'css', 'csgo', 'cs2', 'csp'), true)
-            || in_array(strtolower((string) $row[0]), array('cstrike', 'czero', 'css', 'csgo', 'cs2', 'csp'), true)) {
+        if (in_array(strtolower((string) $row[1]), kastRoundGames(), true) || in_array(strtolower((string) $row[0]), kastRoundGames(), true)) {
             $games[] = $row[0];
         }
     }
     return $games;
-}
-
-/**
- * The ids of the servers KAST is not strict on (the setting loose, as Kast.plib reads it): where the players come back,
- * each life is a round there.
- */
-function kastLoose($plugin)
-{
-    return array_values(array_map('intval', array_filter(explode(',', (string) pluginSetting($plugin, 'loose', '')), 'is_numeric')));
-}
-
-/**
- * Whether a game has a server KAST is not strict on.
- */
-function kastLooseGame($plugin, $game)
-{
-    global $db;
-    $ids = kastLoose($plugin);
-    if (!$ids) {
-        return false;
-    }
-    $db->query("SELECT COUNT(*) FROM hlstats_Servers WHERE game = '" . $db->escape($game) . "' AND serverId IN (" . implode(',', $ids) . ")");
-    return (int) $db->fetch_row()[0] > 0;
 }
 
 /**

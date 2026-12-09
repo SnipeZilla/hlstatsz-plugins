@@ -444,28 +444,54 @@ if ($view === 'player') {
 
 printSectionTitle(t('elo.tab.rules'));
 $months = $number('season_months');
-// Whether a rated server of this game is not strict (the setting loose: the ids of those servers)
-$isLoose = false;
-if ($ids = array_map('intval', array_filter(explode(',', (string) pluginSetting($plugin, 'loose', '')), 'is_numeric'))) {
-    $db->query("SELECT COUNT(*) FROM hlstats_Servers AS s JOIN hlstats_Elo_Servers AS e ON e.serverId = s.serverId WHERE s.game = '$g' AND s.serverId IN (" . implode(',', $ids) . ")");
-    $isLoose = (int) $db->fetch_row()[0] > 0;
+// Whether bots, or maps without teams, are rated in this game (Elo.plib bots_count(), finish_free()): such a match
+// was, or a rated server of it counts the bots (IgnoreBots other than 1) or is a deathmatch (its game type)
+$db->query("SELECT COUNT(*) FROM hlstats_Elo_Matches WHERE game = '$g' AND (mode = 1 OR bots > 0)");
+$withBots = (int) $db->fetch_row()[0] > 0;
+if (!$withBots) {
+    $db->query("
+        SELECT COUNT(*) FROM hlstats_Elo_Servers AS e
+        JOIN hlstats_Servers AS s ON s.serverId = e.serverId
+        JOIN hlstats_Servers_Config AS c ON c.serverId = e.serverId
+        WHERE s.game = '$g' AND ((c.parameter = 'IgnoreBots' AND TRIM(c.value) <> '1') OR (c.parameter = 'GameType' AND c.value = 1))
+    ");
+    $withBots = (int) $db->fetch_row()[0] > 0;
+}
+// The rated servers of this game that have rules of their own (the setting per_server, Elo.plib rule()): said after
+// those of all
+$own     = json_decode((string) pluginSetting($plugin, 'per_server', ''), true);
+$servers = array();
+if (is_array($own) && $own) {
+    $db->query("SELECT s.serverId, s.name FROM hlstats_Elo_Servers AS e JOIN hlstats_Servers AS s ON s.serverId = e.serverId WHERE s.game = '$g' ORDER BY s.sortorder, s.name");
+    while ($row = $db->fetch_array()) {
+        $servers[] = $row;
+    }
+}
+$exceptions = '';
+foreach ($servers as $row) {
+    $is      = is_array($own[$row['serverId']] ?? null) ? $own[$row['serverId']] : array();
+    $minutes = isset($is['minutes']) ? (int) $is['minutes'] : $number('minutes');
+    if ($minutes !== $number('minutes')) {
+        $exceptions .= ' ' . t('elo.rules.counts.server', array('{server}' => $name($row['name']), '{minutes}' => $minutes));
+    }
 }
 $rules  = array(
     'match'     => array(),
-    'counts'    => array('{share}' => $number('share'), '{minutes}' => $number('minutes'), '{players}' => $number('players')),
-    // (the servers that are not strict, the setting loose: bots, and maps without teams)
-    'loose'     => array('{bot_elo}' => nf($number('bot_elo')), '{points}' => $number('points'), '{least}' => 2 * $number('players')),
+    'counts'    => array('{share}' => $number('share'), '{minutes}' => $number('minutes')),
+    // (where the bots count: a team of bots, and maps without teams)
+    'bots'      => array('{bot_elo}' => nf($number('bot_elo')), '{points}' => $number('points')),
     'change'    => array('{points}' => $number('points'), '{start}' => nf($start), '{floor}' => $floor),
     'placement' => array('{placement}' => $placement),
     'season'    => array('{months}' => $months, '{start}' => nf($start), '{keep}' => $number('season_keep')),
 );
 foreach ($rules as $rule => $numbers) {
-    if (($rule === 'placement' && !$placement) || ($rule === 'loose' && !$isLoose)) {
+    if (($rule === 'placement' && !$placement) || ($rule === 'bots' && !$withBots)) {
         continue;
     }
-    // (Who it counts for: and nothing of a match while the daemon itself counts nothing, Elo.plib daemon_off())
+    // (Who it counts for: the servers with rules of their own, and nothing of a match while the daemon itself counts
+    // nothing, Elo.plib daemon_off())
     echo '<h2 class="elo-sub">' . t("elo.rules.$rule.title") . '</h2><p>' . t('elo.rules.' . $rule . ($rule === 'season' && !$months ? '.manual' : ''), $numbers)
-       . ($rule === 'counts' ? ' ' . t('elo.rules.daemon') : '') . '</p>';
+       . ($rule === 'counts' ? $exceptions . ' ' . t('elo.rules.daemon') : '') . '</p>';
 }
 echo '<h2 class="elo-sub">' . t('elo.rules.levels.title') . '</h2><div class="elo-levels">';
 foreach ($levels as $i => $from_elo) {

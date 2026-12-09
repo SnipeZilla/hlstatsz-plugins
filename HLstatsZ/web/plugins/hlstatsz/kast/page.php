@@ -429,17 +429,19 @@ $rules = array(
     'ladder' => array('{n}' => $minAll, '{days}' => $days, '{recent}' => $minDays),
 );
 if (kastSetting($plugin, 'mvp')) {
-    $rules['mvp'] = array('{rounds}' => kastSetting($plugin, 'mvp_rounds'), '{players}' => kastSetting($plugin, 'mvp_players'), '{kast}' => kastSetting($plugin, 'mvp_kast'), '{adr}' => kastSetting($plugin, 'mvp_adr'));
+    $rules['mvp'] = array('{rounds}' => kastSetting($plugin, 'mvp_rounds'), '{kast}' => kastSetting($plugin, 'mvp_kast'), '{adr}' => kastSetting($plugin, 'mvp_adr'));
 }
 $rules['ingame'] = array();
-// Whether a server of this game is not strict (the setting loose): where the players come back, a life is a round
-$lives = kastLooseGame($plugin, $game);
+// Whether the players come back in the rounds of this game, where each life is a round (Kast.plib loose_on()): any
+// game but those of rounds and one life, Counter-Strike
+$real  = strtolower((string) ($realgame ?? (getRealGame($game)[0] ?? '')));
+$lives = !in_array($real !== '' ? $real : strtolower((string) $game), kastRoundGames(), true);
 foreach ($rules as $rule => $numbers) {
     echo '<h2 class="kast-sub">' . t("kast.rules.$rule.title") . '</h2><p>' . t("kast.rules.$rule", $numbers);
     if ($rule === 'rounds' && $lives) {
         // (in Left 4 Dead a kill is one of a special infected: Kast.plib counts none for the common ones)
         echo '</p><p>' . t('kast.rules.lives');
-        if (strtolower((string) ($realgame ?? (getRealGame($game)[0] ?? ''))) === 'l4d') {
+        if ($real === 'l4d') {
             echo ' ' . t('kast.rules.lives.l4d');
         }
     }

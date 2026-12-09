@@ -85,16 +85,17 @@
 .elo-levels > div { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--card-bg); border: var(--card-border); }
 
 /* The settings, in the admin panel */
-/* (the servers of each game: a server's name, then its two ticks in columns) */
+/* (the servers of each game: a server's name, its tick, and what it has of its own, in columns) */
 .elo-admin .elo-games-admin { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); gap: 14px 32px; margin: 8px 0 12px; align-items: start; }
 .elo-admin .elo-game-admin { display: flex; flex-direction: column; }
 .elo-admin .elo-game { padding: 2px 0 6px; }
 .elo-admin .elo-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 18px; padding: 6px 0 6px 26px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-size: .92em; }
 .elo-admin .elo-server-name { overflow-wrap: anywhere; }
-.elo-admin label.elo-rated, .elo-admin label.elo-loose { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-.elo-admin .elo-rated small, .elo-admin .elo-loose small { opacity: .65; }
+.elo-admin label.elo-rated, .elo-admin label.elo-own { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.elo-admin .elo-rated small, .elo-admin .elo-own small { opacity: .65; }
+.elo-admin .elo-own input[type="number"] { width: 70px; }
 /* (a server that is not rated is greyed, but for its tick) */
-.elo-admin .elo-server-row:has(.elo-rated input:not(:checked)) :is(.elo-server-name, .elo-loose) { opacity: .45; }
+.elo-admin .elo-server-row:has(.elo-rated input:not(:checked)) :is(.elo-server-name, .elo-own) { opacity: .45; }
 .elo-admin .elo-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px 22px; align-items: end; }
 .elo-admin .elo-fields label { display: flex; flex-direction: column; gap: 3px; }
 .elo-admin .elo-fields label > span { font-size: .85em; opacity: .8; }
@@ -105,7 +106,7 @@
 .elo-admin [data-tooltip] { cursor: help; border-bottom: 1px dotted currentColor; }
 
 @media (max-width: 600px) {
-    /* (a server's ticks under its name) */
+    /* (a server's tick and its own boxes under its name) */
     .elo-admin .elo-server-row { grid-template-columns: auto auto 1fr; }
     .elo-admin .elo-server-name { grid-column: 1 / -1; }
 }

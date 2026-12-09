@@ -56,9 +56,18 @@ if (($_POST['elo_do'] ?? '') === 'save') {
     foreach (array_keys($rated) as $serverId) {
         $db->query("INSERT INTO hlstats_Elo_Servers (serverId) VALUES ($serverId)");
     }
-    // The rated servers that are not strict (the setting loose, as Elo.plib reads it): their ids
-    $free = array_intersect(array_keys($rated), array_map('intval', is_array($_POST['loose'] ?? null) ? $_POST['loose'] : array()));
-    pluginSettingSave($plugin, 'loose', implode(',', $free));
+    // What a rated server has of its own, "Played at least" (the setting per_server, as Elo.plib reads it: id of a
+    // server => {"minutes": 5}), between what the setting can be. An empty box: the setting of all.
+    $declared = pluginSettingsDeclared($plugin);
+    $posted   = is_array($_POST['own'] ?? null) ? $_POST['own'] : array();
+    $own      = array();
+    foreach (array_keys($rated) as $serverId) {
+        $given = $posted[$serverId]['minutes'] ?? '';
+        if (isset($declared['minutes']) && is_scalar($given) && preg_match('/^\d{1,6}$/', trim((string) $given))) {
+            $own[$serverId]['minutes'] = max($declared['minutes']['min'], min($declared['minutes']['max'], (int) $given));
+        }
+    }
+    pluginSettingSave($plugin, 'per_server', $own ? json_encode($own, JSON_FORCE_OBJECT) : null);
     // (the settings Elo.plib declares, each between what it can be: all of them are in this form)
     pluginSettingsSave($plugin, $_POST);
     $months = (int) ($_POST['season_months'] ?? 0);
@@ -87,7 +96,8 @@ $db->query("SELECT serverId FROM hlstats_Elo_Servers");
 while ($row = $db->fetch_row()) {
     $rated[(int) $row[0]] = true;
 }
-$loose = array_flip(array_map('intval', array_filter(explode(',', (string) pluginSetting($plugin, 'loose', '')), 'is_numeric')));
+$own = json_decode((string) pluginSetting($plugin, 'per_server', ''), true);
+$own = is_array($own) ? $own : array();
 $db->query("SELECT season, startTime FROM hlstats_Elo_Seasons WHERE startTime <= $now ORDER BY season DESC LIMIT 1");
 list($season, $since) = array_map('intval', $db->fetch_row() ?: array(1, $now));
 $db->query("SELECT COUNT(*) FROM hlstats_Elo_Matches WHERE season = $season");
@@ -105,14 +115,18 @@ $field = fn($key, $label, $tip, $unit = '') => '<label><span' . ($tip !== '' ? '
        . '<span>' . pluginSettingInput($plugin, $key) . ' ' . $h($unit) . '</span></label>';
 $tick  = fn($key, $label, $tip = '', $on = null, $class = '') => '<label class="elo-tick' . ($class !== '' ? " $class" : '') . '"><input type="checkbox" name="' . $key . '" value="1"' . (($on ?? $value($key)) ? ' checked' : '') . '> '
        . '<span' . ($tip !== '' ? ' data-tooltip="' . $h($tip) . '"' : '') . '>' . $h($label) . '</span></label>';
+// A rated server's own "Played at least": empty, it has the setting of all (grey in the box)
+$declared = pluginSettingsDeclared($plugin);
+$ownBox   = fn($serverId, $key, $unit, $tip) => '<label class="elo-own"><input type="number" name="own[' . $serverId . '][' . $key . ']" value="' . $h($own[$serverId][$key] ?? '') . '"'
+          . ' min="' . $declared[$key]['min'] . '" max="' . $declared[$key]['max'] . '" placeholder="' . $value($key) . '"> <small data-tooltip="' . $h($tip) . '">' . $h($unit) . '</small></label>';
 ?>
 <div class="hlstats-admin-propgroup">
 <b>Rated servers</b>
-<p class="elo-note">ELO rates matches between two teams of players, like matchmaking platforms do: bots don't count.<br>
-<i>Non-strict</i>: for any other server. Players against bots is a match (IgnoreBots off, e.g. Left 4 Dead), and free-for-all is rated player against player by kills.</p>
+<p class="elo-note">ELO rates matches between two teams of players, like matchmaking platforms do. Bots count where HLstatsZ counts them (IgnoreBots 0 or -1, e.g. Left 4 Dead): players against bots is then a match. A map without teams, or a server whose game type is deathmatch, is rated free-for-all: player against player, by kills.<br>
+A match needs the players HLstatsZ needs to give points on its server (MinPlayers), and a player on each team who was there for enough of it. A rated server can have its own <i>Played at least</i>: left empty, it has the one of all, below.</p>
 <div class="elo-games-admin">
 <?php
-// (the servers of each game: a server's name, then its two ticks, in columns)
+// (the servers of each game: a server's name, its tick, and what it has of its own, in columns)
 $game = null;
 foreach ($servers as $serverId => $server) {
     if ($server['game'] !== $game) {
@@ -121,7 +135,7 @@ foreach ($servers as $serverId => $server) {
     }
     echo '<div class="elo-server-row"><span class="elo-server-name">' . $h($server['name']) . '</span>'
        . '<label class="elo-tick elo-rated"><input type="checkbox" name="servers[]" value="' . $serverId . '"' . (isset($rated[$serverId]) ? ' checked' : '') . '> <small>Rated</small></label>'
-       . '<label class="elo-tick elo-loose"><input type="checkbox" name="loose[]" value="' . $serverId . '"' . (isset($loose[$serverId]) ? ' checked' : '') . '> <small>Non-strict</small></label></div>';
+       . $ownBox($serverId, 'minutes', 'min', 'Played at least, on this server. Empty: ' . $value('minutes') . ' minutes, the setting of all.') . '</div>';
 }
 echo $game !== null ? '</div>' : '';
 ?>
@@ -131,11 +145,9 @@ echo $game !== null ? '</div>' : '';
 <div class="hlstats-admin-propgroup">
 <b>A match</b>
 <div class="elo-fields">
-    <?= $field('minutes', 'Played at least', 'A shorter map is not rated', 'minutes') ?>
-    <?= $field('players', 'Players a team, at least', 'Bots are not players', '') ?>
+    <?= $field('minutes', 'Played at least', 'A shorter map is not rated. A rated server can have its own, above.', 'minutes') ?>
     <?= $field('share', 'A player was there for', 'Of the match, on one team. Also when he left before the end.', '% at least') ?>
-    <?= $tick('kills', 'No rounds: more kills wins', 'On a map where the game gives no score and no round is won. Unticked: such a map is not rated.') ?>
-    <?= $field('bot_elo', 'ELO of a team of bots', 'On a server that is Non-strict. Beating the bots gives less and less to a player above it, and losing to them takes more.', '') ?>
+    <?= $field('bot_elo', 'ELO of a team of bots', 'Where HLstatsZ counts the bots (IgnoreBots 0 or -1). Beating the bots gives less and less to a player above it, and losing to them takes more.', '') ?>
 </div>
 </div>
 
@@ -144,7 +156,7 @@ echo $game !== null ? '</div>' : '';
 <div class="elo-fields">
     <?= $field('points', 'An even match', 'What two teams of the same ELO play for. More for beating a stronger team, less for a weaker one.', 'points') ?>
     <?= $field('placement', 'Placement matches', 'The first matches of a season: they count double, and the ELO shows when they are played. 0: none.', '') ?>
-    <?= $tick('say', 'Tell the players in game', 'When a match ends, and when a player types elo in the chat') ?>
+    <?= $tick('say', 'Tell the players in game', 'Each player who played a match is told what it did when he joins a team again (on the next map): the score, and his ELO. And a player who types elo in the chat is told his ELO.') ?>
 </div>
 </div>
 

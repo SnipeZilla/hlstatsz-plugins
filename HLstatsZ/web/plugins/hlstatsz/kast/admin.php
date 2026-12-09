@@ -57,9 +57,6 @@ if (($_POST['kast_do'] ?? '') === 'save') {
     }
     $out = array_values(array_intersect(array_keys($servers), array_map('intval', is_array($_POST['skip'] ?? null) ? $_POST['skip'] : array())));
     pluginSettingSave($plugin, 'skip', implode(',', $out));
-    // The servers it is not strict on (the setting loose, as Kast.plib reads it): their ids
-    $free = array_values(array_intersect(array_keys($servers), array_map('intval', is_array($_POST['loose'] ?? null) ? $_POST['loose'] : array())));
-    pluginSettingSave($plugin, 'loose', implode(',', $free));
     // (the settings Kast.plib declares, each between what it can be: all of them are in this form)
     pluginSettingsSave($plugin, $_POST);
     if (!empty($_POST['erase'])) {
@@ -75,7 +72,6 @@ if (($_POST['kast_do'] ?? '') === 'save') {
 $value   = fn($key) => kastSetting($plugin, $key);
 $counted = array_flip(kastGames($plugin));
 $skipped = array_flip(array_map('intval', array_filter(explode(',', (string) pluginSetting($plugin, 'skip', '')), 'is_numeric')));
-$loose   = array_flip(kastLoose($plugin));
 
 if (!$counted) {
     message('warning', 'KAST is counted for no game: tick the games it is for.');
@@ -92,18 +88,16 @@ $tick  = fn($key, $label, $tip = '', $on = null, $class = '') => '<label class="
 ?>
 <div class="hlstats-admin-propgroup">
 <b>Games</b> <span class="kast-note"><?= nf($players) ?> players &middot; <?= nf($rounds) ?> rounds counted &middot; <?= nf($mvps) ?> MVPs</span>
-<p class="kast-note">KAST is made for round-based games like competitive Counter-Strike, where players respawn only when a new round starts.<br>
-<i>Non-strict</i>: for games where players respawn during a round (team deathmatch, Team Fortress 2, Left 4 Dead). The rules are looser: each life counts as a round.<br>
+<p class="kast-note">KAST is made for round-based games like competitive Counter-Strike, where players respawn only when a new round starts. Where they respawn during a round (team deathmatch, Team Fortress 2, Left 4 Dead), each life counts as a round: KAST sees it by itself, nothing to set.<br>
 <i>Not counted</i>: leaves that server out. KAST needs two teams: free-for-all is never counted.</p>
 <div class="kast-games-admin">
 <?php
 foreach ($games as $code => $game) {
     echo '<div class="kast-game-admin"><label class="kast-tick kast-game"><input type="checkbox" name="games[]" value="' . $h($code) . '"' . (isset($counted[$code]) ? ' checked' : '') . '> <b>' . $h($game['name']) . '</b></label>';
-    // (each server: its name, then its two ticks, in columns)
+    // (each server: its name, then its tick, in columns)
     foreach ($game['servers'] as $serverId => $server) {
         echo '<div class="kast-server-row"><span class="kast-server-name">' . $h($server) . '</span>'
-           . '<label class="kast-tick kast-skip"><input type="checkbox" name="skip[]" value="' . $serverId . '"' . (isset($skipped[$serverId]) ? ' checked' : '') . '> <small>Not counted</small></label>'
-           . '<label class="kast-tick kast-loose"><input type="checkbox" name="loose[]" value="' . $serverId . '"' . (isset($loose[$serverId]) ? ' checked' : '') . '> <small>Non-strict</small></label></div>';
+           . '<label class="kast-tick kast-skip"><input type="checkbox" name="skip[]" value="' . $serverId . '"' . (isset($skipped[$serverId]) ? ' checked' : '') . '> <small>Not counted</small></label></div>';
     }
     echo '</div>';
 }
@@ -134,8 +128,7 @@ foreach ($games as $code => $game) {
 <b>The MVP of each map</b>
 <div class="kast-fields">
     <?= $tick('mvp', 'An MVP for each map', 'The best KAST of the map, told in game when the next map has started (Counter-Strike 2: when the match ends). Each game it is counted on has the daily award KAST MVP, the player who was MVP most often that day: Game Settings > the game > Plyr Action Awards') ?>
-    <?= $field('mvp_rounds', 'Played at least', 'Rounds of the map, to be its MVP. Where each life is a round (Non-strict): his kills, assists and deaths together.', 'rounds') ?>
-    <?= $field('mvp_players', 'Players who did', 'A map has an MVP when that many players played enough of it', 'players') ?>
+    <?= $field('mvp_rounds', 'Played at least', 'Rounds of the map, to be its MVP: a map has one when two players did at least, its rounds counted while HLstatsZ gives points there (MinPlayers). Where each life is a round (the players respawn during a round): his kills, assists and deaths together.', 'rounds') ?>
     <?= $field('mvp_kast', 'KAST at least', '', '%') ?>
     <?= $field('mvp_adr', 'ADR at least', 'A player who survives every round hiding has a high KAST and a low ADR: this keeps him from being the MVP. Only where the hits are logged. 0: no minimum.', '') ?>
     <?= $field('points', 'Points for the MVP', 'Points of the ranking of HLstatsZ. 0: none.', 'points') ?>
