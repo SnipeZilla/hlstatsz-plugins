@@ -463,7 +463,7 @@ if ($view === 'player') {
 printSectionTitle(t('elo.tab.rules'));
 $months = $number('season_months');
 // Whether bots, or maps without teams, are rated in this game (Elo.plib bots_count(), finish_free()): such a match
-// was, or a rated server of it counts the bots (IgnoreBots other than 1) or is a deathmatch (its game type)
+// was, or a rated server of it counts the bots (IgnoreBots 0: any other value is 1) or is a deathmatch (its game type)
 $db->query("SELECT COUNT(*) FROM hlstats_Elo_Matches WHERE game = '$g' AND (mode = 1 OR bots > 0)");
 $withBots = (int) $db->fetch_row()[0] > 0;
 if (!$withBots) {
@@ -471,7 +471,7 @@ if (!$withBots) {
         SELECT COUNT(*) FROM hlstats_Elo_Servers AS e
         JOIN hlstats_Servers AS s ON s.serverId = e.serverId
         JOIN hlstats_Servers_Config AS c ON c.serverId = e.serverId
-        WHERE s.game = '$g' AND ((c.parameter = 'IgnoreBots' AND TRIM(c.value) <> '1') OR (c.parameter = 'GameType' AND c.value = 1))
+        WHERE s.game = '$g' AND ((c.parameter = 'IgnoreBots' AND TRIM(c.value) = '0') OR (c.parameter = 'GameType' AND c.value = 1))
     ");
     $withBots = (int) $db->fetch_row()[0] > 0;
 }

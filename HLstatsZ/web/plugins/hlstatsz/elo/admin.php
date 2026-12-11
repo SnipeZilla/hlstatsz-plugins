@@ -122,7 +122,7 @@ $ownBox   = fn($serverId, $key, $unit, $tip) => '<label class="elo-own"><input t
 ?>
 <div class="hlstats-admin-propgroup">
 <b>Rated servers</b>
-<p class="elo-note">ELO rates matches between two teams of players, like matchmaking platforms do. Bots count where HLstatsZ counts them (IgnoreBots 0 or -1, e.g. Left 4 Dead): players against bots is then a match. A map without teams, or a server whose game type is deathmatch, is rated free-for-all: player against player, by kills.<br>
+<p class="elo-note">ELO rates matches between two teams of players, like matchmaking platforms do. Bots count where HLstatsZ counts them (IgnoreBots 0, e.g. Left 4 Dead): players against bots is then a match. A map without teams, or a server whose game type is deathmatch, is rated free-for-all: player against player, by kills.<br>
 A match needs the players HLstatsZ needs to give points on its server (MinPlayers), and a player on each team who was there for enough of it. A rated server can have its own <i>Played at least</i>: left empty, it has the one of all, below.</p>
 <div class="elo-games-admin">
 <?php
@@ -147,7 +147,7 @@ echo $game !== null ? '</div>' : '';
 <div class="elo-fields">
     <?= $field('minutes', 'Played at least', 'A shorter map is not rated. A rated server can have its own, above.', 'minutes') ?>
     <?= $field('share', 'A player was there for', 'Of the match, on one team. Also when he left before the end.', '% at least') ?>
-    <?= $field('bot_elo', 'ELO of a team of bots', 'Where HLstatsZ counts the bots (IgnoreBots 0 or -1). Beating the bots gives less and less to a player above it, and losing to them takes more.', '') ?>
+    <?= $field('bot_elo', 'ELO of a team of bots', 'Where HLstatsZ counts the bots (IgnoreBots 0). Beating the bots gives less and less to a player above it, and losing to them takes more.', '') ?>
 </div>
 </div>
 
