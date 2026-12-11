@@ -17,7 +17,7 @@
 # award pages of each game of a rated server from the start.
 #
 # A match is two teams of players, and a bot is nobody: the way matchmaking platforms rate. Two things the servers say
-# themselves, nothing to set: where HLstatsZ counts the bots (IgnoreBots 0), a bot is somebody, as he is for its
+# themselves, nothing to set: where HLstatsZ counts the bots (not IgnoreBots 1), a bot is somebody, as he is for its
 # ranking, and a team with nobody but bots is a team too, of a set ELO (bot_elo). And a map without teams (a
 # deathmatch, every player on his own: nobody on a side, or a server whose game type is deathmatch) is rated player
 # against player, by their kills (see finish_free()).
@@ -59,7 +59,7 @@ my %SETTINGS = (
 
 HLZ::plugin(
     name        => 'Elo',
-    version     => '1.0.2',
+    version     => '1.0.1',
     api         => 1,
     author      => 'SnipeZilla',
     description => 'A ladder for each game: every map on a rated server is a match, and its teams gain or lose ELO by how strong the other one was',
@@ -627,12 +627,11 @@ sub kill_off
     return $server && HLZ::not_counted($server) ? 1 : 0;
 }
 
-# Whether a bot is somebody on a server: where HLstatsZ counts the bots (IgnoreBots 0), as its ranking does. Any
-# other value ignores them, as the daemon reads the setting.
+# Whether a bot is somebody on a server: where HLstatsZ counts the bots (not IgnoreBots 1), as its ranking does
 sub bots_count
 {
     my ($server) = @_;
-    return $server && ($server->{ignore_bots} // 1) == 0 ? 1 : 0;
+    return $server && ($server->{ignore_bots} || 0) != 1 ? 1 : 0;
 }
 
 #
