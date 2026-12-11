@@ -1,8 +1,6 @@
 /* ELO: its page (the ladder of a game), its settings in the admin panel, and its part of the page of a player */
 .elo-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; }
 .elo-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
-.elo-tabs a { padding: 6px 14px; border-radius: 6px; border: var(--card-border); text-decoration: none; font-weight: 600; }
-.elo-tabs a.active, .elo-tabs a:hover { background: var(--button-bg); color: var(--button-color); border-color: transparent; }
 .elo-seasons { width: auto; }
 .elo-sub { margin: 22px 0 8px; font-size: 1.1em; }
 .elo-note, .elo-muted { opacity: .7; }

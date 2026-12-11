@@ -82,7 +82,8 @@ if (!$alone) {
     echo '<div class="elo"><div class="elo-bar"><nav class="elo-tabs">';
     foreach (array('ladder' => array(), 'matches' => array('view' => 'matches'), 'rules' => array('view' => 'rules')) as $tab => $params) {
         $here = $view === $tab || ($tab === 'ladder' && $view === 'player') || ($tab === 'matches' && $view === 'match');
-        echo '<a href="' . $link($params) . '"' . ($here ? ' class="active"' : '') . '>' . t("elo.tab.$tab") . '</a>';
+        $info = ($tab === 'ladder' && $view === 'player') ? ' info' : '';
+        echo '<a class="hlstats-view'.$info.'" href="' . $link($params) . '"' . ($here ? ' aria-current="page"' : '') . '>' . t("elo.tab.$tab") . '</a>';
     }
     echo '</nav>';
     if (count($seasons) > 1) {
@@ -129,15 +130,33 @@ if ($view === 'ladder') {
     if (!$alone) {
         printSectionTitle(t('elo.title') . ' &middot; ' . $h(t('elo.season', array('{n}' => $season))));
     }
+    $sorts = array(
+        'rank'    => 'rank_position',
+        'player'  => 'p.lastName',
+        'elo'     => 'e.elo',
+        'matches' => 'e.matches',
+        'won'     => 'e.wins',
+        'draw'    => 'e.draws',
+        'lost'    => 'e.losses',
+        'winrate' => 'e.wins / NULLIF(e.matches, 0)',
+        'peak'    => 'e.peak',
+    );
+    $sort      = is_string($_GET['sort'] ?? null) ? $_GET['sort'] : '';
+    $sortorder = is_string($_GET['sortorder'] ?? null) && strtoupper($_GET['sortorder']) === 'ASC' ? 'ASC' : 'DESC';
+    if (!isset($sorts[$sort])) {
+        list($sort, $sortorder) = array('rank', 'ASC');
+    }
     $db->query("SELECT COUNT(*) FROM $from WHERE $ranked");
     $total  = (int) $db->fetch_row()[0];
     $pageNo = min($pageNo, max(1, (int) ceil($total / 50)));
     $rows   = array();
+    // the rank of each player whatever the sort
     $db->query("
-        SELECT e.playerId, e.elo, e.matches, e.wins, e.draws, e.losses, e.peak, e.form, p.lastName, p.flag, p.country
+        SELECT e.playerId, e.elo, e.matches, e.wins, e.draws, e.losses, e.peak, e.form, p.lastName, p.flag, p.country,
+               RANK() OVER (ORDER BY e.elo DESC) AS rank_position
         FROM $from
         WHERE $ranked
-        ORDER BY e.elo DESC, e.wins DESC, e.matches ASC, e.playerId ASC
+        ORDER BY {$sorts[$sort]} $sortorder, e.elo DESC, e.wins DESC, e.matches ASC, e.playerId ASC
         LIMIT " . (($pageNo - 1) * 50) . ", 50
     ");
     while ($row = $db->fetch_array()) {
@@ -162,15 +181,14 @@ if ($view === 'ladder') {
         echo '<p class="elo-empty">' . t('elo.none') . '</p>';
     }
     if ($rows) {
+        $th = fn($key, $label, $class = '') => '<th class="' . trim($class . isSorted($key, $sort, $sortorder)) . '">'
+                                             . headerUrl($key, array('sort', 'sortorder'), $box) . $label . '</a></th>';
         echo ($alone ? '' : '<div id="' . $box . '" tabindex="-1">') . '<div class="responsive-table"><table class="elo-table"><tr>'
-           . '<th class="right">#</th><th class="left">' . t('elo.th.player') . '</th><th>' . t('elo.th.level') . '</th><th>' . t('elo.th.elo') . '</th>'
-           . '<th>' . t('elo.th.matches') . '</th><th class="hide">' . t('elo.th.won') . '</th><th class="hide">' . t('elo.th.draw') . '</th><th class="hide">' . t('elo.th.lost') . '</th>'
-           . '<th class="hide-1">' . t('elo.th.winrate') . '</th><th class="hide-1">' . t('elo.th.form') . '</th><th class="hide-2">' . t('elo.th.peak') . '</th></tr>';
-        // (players with the same ELO have the same rank)
-        $rank = $rankOf($rows[0]['elo']);
-        foreach ($rows as $i => $row) {
-            $rank = $i && (int) $row['elo'] === (int) $rows[$i - 1]['elo'] ? $rank : ($i ? ($pageNo - 1) * 50 + $i + 1 : $rank);
-            echo '<tr><td class="nowrap right">' . $rank . '</td><td class="left">' . $player($row) . '</td><td>' . $badge((int) $row['elo']) . '</td>'
+           . $th('rank', t('elo.th.rank')) . $th('player', t('elo.th.player'), 'left') . '<th>' . t('elo.th.level') . '</th>' . $th('elo', t('elo.th.elo'))
+           . $th('matches', t('elo.th.matches')) . $th('won', t('elo.th.won'), 'hide') . $th('draw', t('elo.th.draw'), 'hide') . $th('lost', t('elo.th.lost'), 'hide')
+           . $th('winrate', t('elo.th.winrate'), 'hide-1') . '<th class="hide-1">' . t('elo.th.form') . '</th>' . $th('peak', t('elo.th.peak'), 'hide-2') . '</tr>';
+        foreach ($rows as $row) {
+            echo '<tr><td class="nowrap right">' . (int) $row['rank_position'] . '</td><td class="left">' . $player($row) . '</td><td>' . $badge((int) $row['elo']) . '</td>'
                . '<td class="nowrap elo-elo">' . nf($row['elo']) . '</td><td class="nowrap">' . nf($row['matches']) . '</td>'
                . '<td class="nowrap hide">' . nf($row['wins']) . '</td><td class="nowrap hide">' . nf($row['draws']) . '</td><td class="nowrap hide">' . nf($row['losses']) . '</td>'
                . '<td class="nowrap hide-1">' . ($row['matches'] ? round(100 * $row['wins'] / $row['matches']) : 0) . '%</td>'

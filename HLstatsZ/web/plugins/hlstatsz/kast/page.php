@@ -60,7 +60,8 @@ if (!$alone) {
     echo '<div class="kast"><div class="kast-bar"><nav class="kast-tabs">';
     foreach (array('ladder' => array(), 'mvps' => array('view' => 'mvps'), 'rules' => array('view' => 'rules')) as $tab => $params) {
         $here = $view === $tab || ($tab === 'ladder' && $view === 'player');
-        echo '<a href="' . $link($params) . '"' . ($here ? ' class="active"' : '') . '>' . t("kast.tab.$tab") . '</a>';
+        $info = ($tab === 'ladder' && $view === 'player') ? ' info' : '';
+        echo '<a class="hlstats-view'.$info.'" href="' . $link($params) . '"' . ($here ? ' aria-current="page"' : '') . '>' . t("kast.tab.$tab") . '</a>';
     }
     echo '</nav>';
     if (!in_array($game, kastGames($plugin), true)) {
@@ -91,17 +92,23 @@ $split = function ($row) use ($h) {
 if ($view === 'ladder') {
     $min   = $recent ? $minDays : $minAll;
     $sorts = array(
-        'kast'   => 'kast / rounds DESC, rounds DESC',
-        'rounds' => 'rounds DESC, kast / rounds DESC',
-        'adr'    => 'damage / NULLIF(dmgRounds, 0) DESC, kast / rounds DESC',
-        'k'      => 'kRounds / rounds DESC, kast / rounds DESC',
-        'a'      => 'aRounds / rounds DESC, kast / rounds DESC',
-        's'      => 'sRounds / rounds DESC, kast / rounds DESC',
-        't'      => 'tRounds / rounds DESC, kast / rounds DESC',
-        'trades' => 'tradeKills DESC, kast / rounds DESC',
-        'mvps'   => 'mvps DESC, kast / rounds DESC',
+        'rank'   => 'rank_position',
+        'player' => 'p.lastName',
+        'kast'   => 'l.kast / l.rounds',
+        'rounds' => 'l.rounds',
+        'k'      => 'l.kRounds / l.rounds',
+        'a'      => 'l.aRounds / l.rounds',
+        's'      => 'l.sRounds / l.rounds',
+        't'      => 'l.tRounds / l.rounds',
+        'adr'    => 'l.damage / NULLIF(l.dmgRounds, 0)',
+        'trades' => 'l.tradeKills',
+        'mvps'   => 'l.mvps',
     );
-    $sort  = isset($sorts[$_GET['sort'] ?? '']) ? $_GET['sort'] : 'kast';
+    $sort      = is_string($_GET['sort'] ?? null) ? $_GET['sort'] : '';
+    $sortorder = is_string($_GET['sortorder'] ?? null) && strtoupper($_GET['sortorder']) === 'ASC' ? 'ASC' : 'DESC';
+    if (!isset($sorts[$sort])) {
+        list($sort, $sortorder) = array('rank', 'ASC');
+    }
     $cols  = 'rounds, kast, kRounds, aRounds, sRounds, tRounds, kills, deaths, assists, flashAssists, damage, dmgRounds, tradeKills';
     if ($recent) {
         $sum  = implode(', ', array_map(fn($col) => "SUM(d.$col) AS $col", explode(', ', $cols)));
@@ -120,8 +127,8 @@ if ($view === 'ladder') {
     $pageNo = min($pageNo, max(1, (int) ceil($total / 50)));
     $scale  = kastScale($game, $min, $recent ? $days : 0);
     $rows   = array();
-    // (the columns sorted on are those of the ladder l: hlstats_Players has none of their names)
-    $db->query("SELECT l.*, p.lastName, p.flag, p.country FROM $from ORDER BY {$sorts[$sort]}, l.playerId ASC LIMIT " . (($pageNo - 1) * 50) . ", 50");
+    $db->query("SELECT l.*, p.lastName, p.flag, p.country, RANK() OVER (ORDER BY l.kast * 1e0 / l.rounds DESC, l.rounds DESC) AS rank_position
+                FROM $from ORDER BY {$sorts[$sort]} $sortorder, rank_position ASC, l.playerId ASC LIMIT " . (($pageNo - 1) * 50) . ", 50");
     while ($row = $db->fetch_array()) {
         $rows[] = $row;
     }
@@ -151,9 +158,10 @@ if ($view === 'ladder') {
 
     if (!$alone) {
         printSectionTitle(t('kast.title') . ' &middot; ' . $h($recent ? t('kast.period.days', array('{n}' => $days)) : t('kast.period.all')));
-        echo '<div class="kast-bar"><nav class="kast-periods">'
-           . '<a href="' . $link($sort !== 'kast' ? array('sort' => $sort) : array()) . '"' . (!$recent ? ' class="active"' : '') . '>' . t('kast.period.all') . '</a>'
-           . '<a href="' . $link(array('period' => 'recent') + ($sort !== 'kast' ? array('sort' => $sort) : array())) . '"' . ($recent ? ' class="active"' : '') . '>' . $h(t('kast.period.days', array('{n}' => $days))) . '</a>'
+        $sorted = $sort !== 'rank' || $sortorder !== 'ASC' ? array('sort' => $sort, 'sortorder' => strtolower($sortorder)) : array();
+        echo '<div class="kast-bar kast-views"><nav class="kast-periods">'
+           . '<a class="hlstats-view" href="' . $link($sorted) . '"' . (!$recent ? ' aria-current="page"' : '') . '>' . t('kast.period.all') . '</a>'
+           . '<a class="hlstats-view" href="' . $link(array('period' => 'recent') + $sorted) . '"' . ($recent ? ' aria-current="page"' : '') . '>' . $h(t('kast.period.days', array('{n}' => $days))) . '</a>'
            . '</nav>';
         if (count($scale) >= 5) {
             echo '<span class="kast-note">' . t('kast.scale', array('{median}' => nf(kastAt($scale, 50), 1), '{top}' => nf(kastAt($scale, 90), 1))) . '</span>';
@@ -165,13 +173,12 @@ if ($view === 'ladder') {
         return;
     }
 
-    // A column that sorts the ladder: its link, lit when it is the one
-    $th = function ($key, $label, $class = '', $tip = '') use ($link, $sort, $recent, $h) {
-        $params = ($recent ? array('period' => 'recent') : array()) + ($key !== 'kast' ? array('sort' => $key) : array());
-        return '<th class="' . trim($class . ($sort === $key ? ' kast-sorted' : '')) . '"' . ($tip !== '' ? ' data-tooltip="' . $h($tip) . '"' : '') . '><a href="' . $link($params) . '">' . $label . '</a></th>';
+    $th = function ($key, $label, $class = '', $tip = '') use ($sort, $sortorder, $box, $h) {
+        return '<th class="' . trim($class . isSorted($key, $sort, $sortorder)) . '"' . ($tip !== '' ? ' data-tooltip="' . $h($tip) . '"' : '') . '>'
+             . headerUrl($key, array('sort', 'sortorder'), $box) . $label . '</a></th>';
     };
     echo ($alone ? '' : '<div id="' . $box . '" tabindex="-1">') . '<div class="responsive-table"><table class="kast-table"><tr>'
-       . '<th class="right">#</th><th class="left">' . t('kast.th.player') . '</th>'
+       . $th('rank', t('kast.th.rank')) . $th('player', t('kast.th.player'), 'left')
        . $th('kast', t('kast.th.kast'), '', t('kast.th.kast.tip'))
        . $th('rounds', t('kast.th.rounds'))
        . '<th class="hide-1">' . t('kast.th.split') . '</th>'
@@ -181,17 +188,10 @@ if ($view === 'ladder') {
        . $th('trades', t('kast.th.trades'), 'hide-2', t('kast.th.trades.tip'))
        . $th('mvps', t('kast.th.mvps'), 'hide-2', t('kast.th.mvps.tip'))
        . '</tr>';
-    // (sorted by KAST, players with the same KAST in the same rounds have the same rank)
-    $rank = $sort === 'kast' ? kastRank($game, $min, $rows[0]['kast'], $rows[0]['rounds']) : 0;
-    foreach ($rows as $i => $row) {
+    // (his rank whatever the sort: players with the same KAST in the same rounds have the same)
+    foreach ($rows as $row) {
         $pct = kastPct($row['kast'], $row['rounds']);
-        if ($sort === 'kast') {
-            $same = $i && (int) $row['kast'] * (int) $rows[$i - 1]['rounds'] === (int) $rows[$i - 1]['kast'] * (int) $row['rounds'] && (int) $row['rounds'] === (int) $rows[$i - 1]['rounds'];
-            $rank = $i ? ($same ? $rank : ($pageNo - 1) * 50 + $i + 1) : ($recent ? ($pageNo - 1) * 50 + 1 : $rank);
-        } else {
-            $rank = ($pageNo - 1) * 50 + $i + 1;
-        }
-        echo '<tr><td class="nowrap right">' . $rank . '</td><td class="left">' . $player($row) . '</td>'
+        echo '<tr><td class="nowrap right">' . (int) $row['rank_position'] . '</td><td class="left">' . $player($row) . '</td>'
            . '<td class="nowrap kast-main">' . kastValue($pct, $scale) . '</td><td class="nowrap">' . nf($row['rounds']) . '</td>'
            . '<td class="hide-1">' . $split($row) . '</td>';
         foreach (array('kRounds', 'aRounds', 'sRounds', 'tRounds') as $col) {
