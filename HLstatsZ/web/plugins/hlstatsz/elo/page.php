@@ -148,7 +148,7 @@ if ($view === 'ladder') {
     }
     $db->query("SELECT COUNT(*) FROM $from WHERE $ranked");
     $total  = (int) $db->fetch_row()[0];
-    $pageNo = min($pageNo, max(1, (int) ceil($total / 50)));
+    $pageNo = min($pageNo, max(1, (int) ceil($total / 30)));
     $rows   = array();
     // the rank of each player whatever the sort
     $db->query("
@@ -157,7 +157,7 @@ if ($view === 'ladder') {
         FROM $from
         WHERE $ranked
         ORDER BY {$sorts[$sort]} $sortorder, e.elo DESC, e.wins DESC, e.matches ASC, e.playerId ASC
-        LIMIT " . (($pageNo - 1) * 50) . ", 50
+        LIMIT " . (($pageNo - 1) * 30) . ", 30
     ");
     while ($row = $db->fetch_array()) {
         $rows[] = $row;
@@ -194,7 +194,7 @@ if ($view === 'ladder') {
                . '<td class="nowrap hide-1">' . ($row['matches'] ? round(100 * $row['wins'] / $row['matches']) : 0) . '%</td>'
                . '<td class="nowrap hide-1">' . $form($row['form']) . '</td><td class="nowrap hide-2">' . nf($row['peak']) . '</td></tr>';
         }
-        echo '</table></div>' . Pagination($total, $pageNo, 50, 'page', true, $box) . ($alone ? '' : '</div>');
+        echo '</table></div>' . Pagination($total, $pageNo, 30, 'page', true, $box) . ($alone ? '' : '</div>');
     }
     if ($alone) {
         return;

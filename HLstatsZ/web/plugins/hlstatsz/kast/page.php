@@ -124,11 +124,11 @@ if ($view === 'ladder') {
     $from .= " JOIN hlstats_Players AS p ON p.playerId = l.playerId AND p.hideranking = 0";
     $db->query("SELECT COUNT(*) FROM $from");
     $total  = (int) $db->fetch_row()[0];
-    $pageNo = min($pageNo, max(1, (int) ceil($total / 50)));
+    $pageNo = min($pageNo, max(1, (int) ceil($total / 30)));
     $scale  = kastScale($game, $min, $recent ? $days : 0);
     $rows   = array();
     $db->query("SELECT l.*, p.lastName, p.flag, p.country, RANK() OVER (ORDER BY l.kast * 1e0 / l.rounds DESC, l.rounds DESC) AS rank_position
-                FROM $from ORDER BY {$sorts[$sort]} $sortorder, rank_position ASC, l.playerId ASC LIMIT " . (($pageNo - 1) * 50) . ", 50");
+                FROM $from ORDER BY {$sorts[$sort]} $sortorder, rank_position ASC, l.playerId ASC LIMIT " . (($pageNo - 1) * 30) . ", 30");
     while ($row = $db->fetch_array()) {
         $rows[] = $row;
     }
@@ -200,7 +200,7 @@ if ($view === 'ladder') {
         echo '<td class="nowrap hide-1">' . kastAdr($row['damage'], $row['dmgRounds']) . '</td>'
            . '<td class="nowrap hide-2">' . nf($row['tradeKills']) . '</td><td class="nowrap hide-2">' . nf($row['mvps']) . '</td></tr>';
     }
-    echo '</table></div>' . Pagination($total, $pageNo, 50, 'page', true, $box) . ($alone ? '' : '</div>');
+    echo '</table></div>' . Pagination($total, $pageNo, 30, 'page', true, $box) . ($alone ? '' : '</div>');
     if (!$alone) {
         echo '<p class="kast-note kast-foot">' . t('kast.ladder.note', array('{n}' => $min)) . '</p>' . $climbing . '</div>';
     }
