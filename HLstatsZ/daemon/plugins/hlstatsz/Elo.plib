@@ -59,7 +59,7 @@ my %SETTINGS = (
 
 HLZ::plugin(
     name        => 'Elo',
-    version     => '1.0.1',
+    version     => '1.0.2',
     api         => 1,
     author      => 'SnipeZilla',
     description => 'A ladder for each game: every map on a rated server is a match, and its teams gain or lose ELO by how strong the other one was',
@@ -97,7 +97,7 @@ my $FINAL_SCORE = qr/^Team "([^"]+)" (?:scored|final score) "(-?\d+)" with "\d+"
 my $FINAL_WAIT  = 2;
 # The real games (hlstats_Games.realgame) that write the score of both teams after every round, not when the map is
 # over: there it is the score so far, and the match is over when the game says so ("Game Over:") or the map changes
-my %ROUND_SCORES = map { $_ => 1 } qw(csgo cs2);
+my %ROUND_SCORES = map { $_ => 1 } qw(cstrike czero css csgo cs2 csp);
 # "player" switched from team <CT> to <TERRORIST>: the way Counter-Strike 2 says that a player takes a side, and at
 # half time that every player goes to the other one. The daemon does not read that line: it reads the side of a player
 # in his next kill, action or chat line, so one player after the other, well after the sides were swapped.
